@@ -2,7 +2,7 @@ import itertools
 
 import numpy as np
 
-from .utils import Sector, SupplyCurve2D, cheapest_covering, find_intersection
+from .utils import MIN_PRICE_FACTOR, Sector, SupplyCurve2D, cheapest_covering, find_intersection
 
 # Numerical guard: a mine whose remaining reserves fall below this fraction of its capacity is exhausted
 EXHAUSTION_TOLERANCE = 1e-9
@@ -12,7 +12,8 @@ class SupplyPlant:
     # Shared counter so every plant ever built gets a different uid
     _uid_counter = itertools.count()
 
-    def __init__(self, capacity, cost, intensity=None, capex=None, years_in_pool=0, synthetic=False, uid=None):
+    def __init__(self, capacity, cost, intensity=None, capex=None, years_in_pool=0, synthetic=False, uid=None,
+                 name=None):
         """Generic type for a plant that produces a material.
 
         The plant's primitive cost is its conversion cost, the non-material cost per unit of output.
@@ -32,8 +33,10 @@ class SupplyPlant:
                 Defaults to False.
             uid (int, optional): Stable identifier, kept for the plant's whole life so it can be tracked
                 across years in the chain's records. Defaults to the next value of the shared counter.
+            name (str, optional): Label from the input data, kept in the records. Defaults to None.
         """
         self.uid = next(SupplyPlant._uid_counter) if uid is None else uid
+        self.name = name
         self.capacity = capacity
         self.intensity = intensity
         self.conversion_cost = cost
@@ -60,20 +63,18 @@ class SupplyPlant:
 
 
 class Mine(SupplyPlant):
-    def __init__(self, capacity, cost, grade=1.0, recovery=1.0, reserves=None, capex=None, years_in_pool=0,
-                 synthetic=False, uid=None):
+    def __init__(self, capacity, cost, grade=1.0, reserves=None, capex=None, years_in_pool=0,
+                 synthetic=False, uid=None, name=None):
         """A deposit, described by its ore and its reserves.
 
-        The primitives are ore_throughput, grade, recovery and ore_cost; capacity and cost are derived
-        from them, so a change in grade moves both. Given only capacity and cost (grade and recovery 1),
-        the mine behaves like a plain plant with that capacity and cost.
+        The primitives are ore_throughput, grade and ore_cost; capacity and cost are derived from them,
+        so a change in grade moves both. Given only capacity and cost (grade 1), the mine behaves like a
+        plain plant with that capacity and cost.
 
         Args:
-            capacity (float): Nameplate capacity at the given grade and recovery (saleable product per year).
-            cost (float): Cost per unit of saleable product at the given grade and recovery.
+            capacity (float): Nameplate capacity at the given grade (saleable product per year).
+            cost (float): Cost per unit of saleable product at the given grade.
             grade (float, optional): Metal content of the ore. Defaults to 1.
-            recovery (float, optional): Fraction of the contained metal that ends up as saleable product.
-                Defaults to 1.
             reserves (float, optional): Saleable product still in the deposit. Defaults to
                 params.default_reserve_life * capacity, filled in when the stage gets its parameters.
             capex (float, optional): Total capex in currency. Defaults to the stage's
@@ -81,29 +82,35 @@ class Mine(SupplyPlant):
             years_in_pool (int, optional): Full years spent in the current pool. Defaults to 0.
             synthetic (bool, optional): True for mines the data generator created. Defaults to False.
             uid (int, optional): Stable identifier. Defaults to the next value of the shared counter.
+            name (str, optional): Label from the input data, kept in the records. Defaults to None.
         """
         self.uid = next(SupplyPlant._uid_counter) if uid is None else uid
+        self.name = name
         self.synthetic = synthetic
         self.grade = grade
-        self.recovery = recovery
-        self.ore_throughput = capacity/(grade*recovery)
-        self.ore_cost = cost*grade*recovery
+        self.ore_throughput = capacity/grade
+        self.ore_cost = cost*grade
         self.reserves = reserves
         self.capex = capex
         self.years_in_pool = years_in_pool
         # Set when the mine passes the NPV gate, and on every move between pools
         self.npv_at_decision = None
+        # Years in a row an operating mine has cost more than the decision price (close_unprofitable)
+        self.loss_years = 0
+        # True once the mine has closed and come back; it then pays restart_fraction of its capex and
+        # pipeline times (mine_capex, mine_years)
+        self.restarted = False
         self.pool_history = []
 
     @property
     def capacity(self):
-        """Nameplate capacity: ore_throughput * grade * recovery."""
-        return self.ore_throughput*self.grade*self.recovery
+        """Nameplate capacity: ore_throughput * grade."""
+        return self.ore_throughput*self.grade
 
     @property
     def cost(self):
-        """Cost per unit of saleable product: ore_cost / (grade * recovery)."""
-        return self.ore_cost/(self.grade*self.recovery)
+        """Cost per unit of saleable product: ore_cost / grade."""
+        return self.ore_cost/self.grade
 
     @property
     def usable_capacity(self):
@@ -112,7 +119,8 @@ class Mine(SupplyPlant):
 
 
 class WasteStream(SupplyPlant):
-    def __init__(self, capacity, cost, capacity_ratio=None, source=None, mode="flow", stock=None, uid=None):
+    def __init__(self, capacity, cost, capacity_ratio=None, source=None, mode="flow", stock=None, uid=None,
+                 name=None):
         """Subtype of plant specifically for a waste stream stage.
 
         Args:
@@ -123,9 +131,10 @@ class WasteStream(SupplyPlant):
             mode (str): "flow" (capacity = this year's inflow) or "stock" (capacity = running reservoir).
             stock (float, optional): Current reservoir size (stock mode only). Defaults to the initial capacity.
             uid (int, optional): Stable identifier. Defaults to the next value of the shared counter.
+            name (str, optional): Label from the input data, kept in the records. Defaults to None.
         """
         # Recycled feedstock: doesn't consume the upstream input by default, so its cost is independent of the upstream price
-        super().__init__(capacity, cost, intensity=0, uid=uid)
+        super().__init__(capacity, cost, intensity=0, uid=uid, name=name)
         self.capacity_ratio = capacity_ratio
         self.source = source
         self.mode = mode
@@ -267,7 +276,6 @@ class PoolContext:
         self.year = ctx.year
         # Last year's values for this stage, and its parent's decision price (0 for a stage with no parent)
         self.decision_price = ctx.decision_price_of(stage.name)
-        self.production = ctx.production_of(stage.name)
         self.parent_decision_price = 0.0 if stage.parent is None else ctx.decision_price_of(stage.parent.name)
 
     def capacity_of(self, pool_name):
@@ -322,16 +330,27 @@ def present_value(cash, rate):
     return float(np.sum(cash/(1 + rate)**np.arange(len(cash))))
 
 
+def mine_capex(mine, params):
+    """The capex a mine pays to open: all of it, or restart_fraction of it for a mine that closed and
+    came back."""
+    return mine.capex*params.restart_fraction if mine.restarted else mine.capex
+
+
+def mine_years(mine, years, params):
+    """A mine's time in a pipeline pool (feasibility_time or construction_time): the full time, or
+    restart_fraction of it, rounded up, for a mine that closed and came back."""
+    return int(np.ceil(params.restart_fraction*years)) if mine.restarted else years
+
+
 def mine_npv(mine, prices, params, grade_fn):
     """Net present value of deciding to open a mine now.
 
     Years are counted from the decision year, k = 0, matching the simulation calendar: a mine that
-    passes the gate in year t produces from year t + construction_time.
-    - Capex: -capex / construction_time in each of k = 0 ... construction_time - 1 (all of it at k = 0
-      if construction_time is 0).
-    - Production: k = construction_time ... construction_time + mine_life - 1, at full capacity, with
-      cash flow (price - cost) * quantity. Capacity and cost follow the projected grade path (the
-      grade_fn at utilisation 1), and cumulative production stops at the mine's reserves.
+    passes the gate in year t produces from year t + build, with build = mine_years(construction_time).
+    - Capex: -mine_capex / build in each of k = 0 ... build - 1.
+    - Production: k = build ... build + mine_life - 1, at full capacity, with cash flow
+      (price - cost) * quantity. Capacity and cost follow the projected grade path (the grade_fn at
+      utilisation 1), and cumulative production stops at the mine's reserves.
     - Each year is discounted by (1 + discount_rate)**k.
 
     Args:
@@ -343,7 +362,7 @@ def mine_npv(mine, prices, params, grade_fn):
     Returns:
         float: The NPV.
     """
-    build, life = params.construction_time, params.mine_life
+    build, life = mine_years(mine, params.construction_time, params), params.mine_life
 
     grades = np.empty(life)
     grade = mine.grade
@@ -351,14 +370,13 @@ def mine_npv(mine, prices, params, grade_fn):
         grades[j] = grade
         grade = grade_fn(grade, 1.0, params)
 
-    capacity = mine.ore_throughput*grades*mine.recovery
-    cost = mine.ore_cost/(grades*mine.recovery)
+    capacity = mine.ore_throughput*grades
+    cost = mine.ore_cost/grades
     produced_before = np.cumsum(capacity) - capacity
     quantity = np.clip(mine.reserves - produced_before, 0.0, capacity)
 
-    capex_years = max(build, 1)
     cash = np.zeros(build + life)
-    cash[:capex_years] -= mine.capex/capex_years
+    cash[:build] -= mine_capex(mine, params)/build
     cash[build:] += (prices - cost)*quantity
     return present_value(cash, params.discount_rate)
 
@@ -410,10 +428,35 @@ def after_years(n):
     return rule
 
 
+def after_mine_years(name):
+    """Rule for a mining pipeline pool: every mine that has spent its time in the pool, mine_years of
+    the named parameter (feasibility_time or construction_time), in full years."""
+    def rule(mines, ctx):
+        years = getattr(ctx.params, name)
+        return [mine for mine in mines if mine.years_in_pool >= mine_years(mine, years, ctx.params)]
+    return rule
+
+
+def restart_after_cooldown(mines, ctx):
+    """closed -> closed_destination: every mine that has spent closed_cooldown years closed. Each is
+    marked restarted, so from then on it pays restart_fraction of its capex and pipeline times."""
+    movers = [mine for mine in mines if mine.years_in_pool >= ctx.params.closed_cooldown]
+    for mine in movers:
+        mine.restarted = True
+    return movers
+
+
 def close_unprofitable(plants, ctx):
-    """operating -> closed: every mine whose cost this year (after depletion) exceeds last year's
-    decision price."""
-    return [mine for mine in plants if mine.cost > ctx.decision_price]
+    """operating -> closed: every mine whose cost (after this year's depletion) has exceeded last
+    year's decision price in closure_years years in a row. A year at or below the price resets the
+    count, and so does closing, so a mine that comes back starts from 0."""
+    movers = []
+    for mine in plants:
+        mine.loss_years = mine.loss_years + 1 if mine.cost > ctx.decision_price else 0
+        if mine.loss_years >= ctx.params.closure_years:
+            mine.loss_years = 0
+            movers.append(mine)
+    return movers
 
 
 def exhausted(plants, ctx):
@@ -434,35 +477,47 @@ def positive_npv(plants, ctx):
     return movers
 
 
-def margin(plant, ctx):
-    """A processing plant's running margin at last year's decision prices:
-    P - (conversion_cost + intensity * P_parent)."""
-    return ctx.decision_price - (plant.conversion_cost + (plant.intensity or 0.0)*ctx.parent_decision_price)
+def switch_off_gap(plant, ctx):
+    """How far last year's decision price sits above the price below which a processing plant supplies
+    nothing: P - MIN_PRICE_FACTOR * (conversion_cost + intensity * P_parent), at decision prices."""
+    cost = plant.conversion_cost + (plant.intensity or 0.0)*ctx.parent_decision_price
+    return ctx.decision_price - MIN_PRICE_FACTOR*cost
 
 
-def negative_margin(plants, ctx):
-    """operating -> idle: every regular plant whose margin at last year's decision prices is negative.
-    Waste streams and recycled supply never go idle."""
-    return [plant for plant in plants if is_regular(plant) and margin(plant, ctx) < 0]
+def below_switch_off(plants, ctx):
+    """operating -> idle: every regular plant that would supply nothing at last year's decision prices
+    (switch_off_gap below 0). A plant priced between that point and its cost still produces part of
+    its capacity, so it stays. Waste streams and recycled supply never go idle."""
+    return [plant for plant in plants if is_regular(plant) and switch_off_gap(plant, ctx) < 0]
 
 
-def margin_recovered(plants, ctx):
-    """idle -> operating: every plant whose margin at last year's decision prices is back at 0 or above."""
-    return [plant for plant in plants if margin(plant, ctx) >= 0]
+def back_above_switch_off(plants, ctx):
+    """idle -> operating: every plant whose switch_off_gap at last year's decision prices is back at 0
+    or above."""
+    return [plant for plant in plants if switch_off_gap(plant, ctx) >= 0]
 
 
 def fill_incentive_gap(plants, ctx):
     """resource -> developing: the cheapest resource mines that cover the incentive gap.
 
-    target = incentive_ratio * last year's production of the stage (realised output, not capacity)
-    gap    = target - (K_incentive + K_developing), in nameplate capacity
+    target = incentive_ratio * K_operating
+    gap    = target - (K_incentive + K_developing)
+    with every K the nameplate capacity of a pool at this point of the step.
 
     Counting developing capacity stops the same shortfall being refilled every year while earlier
     picks are still in development.
+
+    Mines are ranked on cost + annualised capex per unit of capacity:
+        cost + mine_capex / capacity * r / (1 - (1 + r)**-mine_life),   r = discount_rate
+    so a mine that is cheap to run but dear to build isn't picked ahead of mines that would pass the
+    NPV gate. When every mine's capex is capex_intensity * capacity this ranks the same as cost alone.
     """
-    target = ctx.params.incentive_ratio*ctx.production
+    target = ctx.params.incentive_ratio*ctx.capacity_of("operating")
     gap = target - (ctx.capacity_of("incentive") + ctx.capacity_of("developing"))
-    return cheapest_covering(plants, gap)
+    r = ctx.params.discount_rate
+    annuity = r/(1 - (1 + r)**-ctx.params.mine_life)
+    return cheapest_covering(plants, gap,
+                             lambda mine: mine.cost + mine_capex(mine, ctx.params)/mine.capacity*annuity)
 
 
 # ---------------------------------------------------------------------------
@@ -653,14 +708,23 @@ class MiningStage(SupplyChainStage):
         self.grade_fn = grade_fn
         self.price_path_fn = price_path_fn
         self.capex_intensity = capex_intensity
-
-        # Capex is set once, here, and never recomputed
         for mines in self.pools.values():
-            for mine in mines:
-                if mine.capex is None:
-                    if capex_intensity is None:
-                        raise ValueError(f"Stage {name!r} needs a capex_intensity: mine {mine.uid} has no capex.")
-                    mine.capex = capex_intensity*mine.capacity
+            self._fill_defaults(mines)
+
+    def _fill_defaults(self, mines):
+        """Defaults for mines that have none: capex = capex_intensity * capacity, set once and never
+        recomputed, and, once the stage has its parameters, reserves = default_reserve_life * capacity.
+
+        Args:
+            mines (list): Mines joining the stage (or all of them, when the parameters arrive).
+        """
+        for mine in mines:
+            if mine.capex is None:
+                if self.capex_intensity is None:
+                    raise ValueError(f"Stage {self.name!r} needs a capex_intensity: mine {mine.uid} has no capex.")
+                mine.capex = self.capex_intensity*mine.capacity
+            if mine.reserves is None and self.params is not None:
+                mine.reserves = self.params.default_reserve_life*mine.capacity
 
     # Convenience read-only access, so stage.incentive_pool and friends still work
     @property
@@ -703,17 +767,16 @@ class MiningStage(SupplyChainStage):
             raise ValueError(f"closed_destination {params.closed_destination!r} is not one of {self.pipeline.names}.")
 
         for mines in self.pools.values():
-            for mine in mines:
-                if mine.reserves is None:
-                    mine.reserves = params.default_reserve_life*mine.capacity
+            self._fill_defaults(mines)
         self.set_plants(self.pools["operating"])
 
     def add_plants(self, new_plants):
-        """Add mines straight into production.
+        """Add mines straight into production, with default capex and reserves for those that have none.
 
         Args:
             new_plants (list): Mines to add to the operating pool.
         """
+        self._fill_defaults(new_plants)
         self.pools["operating"].extend(new_plants)
         self.set_plants(self.pools["operating"])
 
@@ -723,18 +786,21 @@ class MiningStage(SupplyChainStage):
 
         1. Depletion of every mine that was operating last year (_deplete).
         2. operating -> exhausted: reserves used up (exhausted).
-        3. operating -> closed: cost after depletion above the decision price (close_unprofitable).
+        3. operating -> closed: cost after depletion above the decision price for closure_years years
+           in a row (close_unprofitable).
         4. Ageing of every mine that hasn't moved this step (Pipeline.age).
-        5. opening -> operating after construction_time years.
+        5. opening -> operating after construction_time years (after_mine_years).
         6. incentive -> opening: positive NPV (positive_npv).
-        7. developing -> incentive after feasibility_time years.
-        8. closed -> closed_destination after closed_cooldown years.
+        7. developing -> incentive after feasibility_time years (after_mine_years).
+        8. closed -> closed_destination after closed_cooldown years, marked restarted
+           (restart_after_cooldown).
         9. resource -> developing: greedy fill of the incentive gap (fill_incentive_gap).
         10. The supply curve is rebuilt from the operating pool.
 
         A mine moves at most once per step. The minimum lead time from resource to operating is
         feasibility_time + 1 + construction_time years: a mine that reaches incentive in step 7 can
-        first pass the NPV gate in step 6 of the following year.
+        first pass the NPV gate in step 6 of the following year. A restarted mine spends
+        restart_fraction of feasibility_time and construction_time (rounded up) in those pools.
 
         Args:
             ctx (StageContext): Read-only view of last year's solved chain.
@@ -750,12 +816,12 @@ class MiningStage(SupplyChainStage):
         self.pipeline.move(self.pools, "operating", "exhausted", exhausted, pool_ctx, moved)
         self.pipeline.move(self.pools, "operating", "closed", close_unprofitable, pool_ctx, moved)
         self.pipeline.age(self.pools, moved)
-        self.pipeline.move(self.pools, "opening", "operating", after_years(params.construction_time),
+        self.pipeline.move(self.pools, "opening", "operating", after_mine_years("construction_time"),
                            pool_ctx, moved)
         self.pipeline.move(self.pools, "incentive", "opening", positive_npv, pool_ctx, moved)
-        self.pipeline.move(self.pools, "developing", "incentive", after_years(params.feasibility_time),
+        self.pipeline.move(self.pools, "developing", "incentive", after_mine_years("feasibility_time"),
                            pool_ctx, moved)
-        self.pipeline.move(self.pools, "closed", params.closed_destination, after_years(params.closed_cooldown),
+        self.pipeline.move(self.pools, "closed", params.closed_destination, restart_after_cooldown,
                            pool_ctx, moved)
         self.pipeline.move(self.pools, "resource", "developing", fill_incentive_gap, pool_ctx, moved)
 
@@ -764,7 +830,8 @@ class MiningStage(SupplyChainStage):
 
     def _deplete(self, mines, ctx):
         """Depletion: each mine loses last year's production from its reserves, and its grade moves
-        along grade_fn at last year's utilisation (production / nameplate capacity).
+        along grade_fn at last year's utilisation (production / nameplate capacity, 0 for a mine a
+        scenario has set to zero capacity).
 
         Args:
             mines (list): The mines that were operating last year.
@@ -773,7 +840,8 @@ class MiningStage(SupplyChainStage):
         for mine in mines:
             produced = ctx.consumed_by(mine)
             mine.reserves = max(mine.reserves - produced, 0.0)
-            mine.grade = self.grade_fn(mine.grade, produced/mine.capacity, self.params)
+            utilisation = produced/mine.capacity if mine.capacity > 0 else 0.0
+            mine.grade = self.grade_fn(mine.grade, utilisation, self.params)
 
 
 class ProcessingStage(SupplyChainStage):
@@ -844,9 +912,10 @@ class ProcessingStage(SupplyChainStage):
         """Advance the stage by one year, in place. Decisions use last year's decision prices.
 
         1. Ageing of every plant (Pipeline.age), before any move, so years_in_pool counts full years.
-        2. idle -> operating: margin back at 0 or above (margin_recovered); the plant produces this year.
+        2. idle -> operating: price back at or above the switch-off point (back_above_switch_off); the
+           plant produces this year.
         3. idle -> closed after max_idle_years years idle.
-        4. operating -> idle: negative margin (negative_margin).
+        4. operating -> idle: price below the switch-off point (below_switch_off).
         5. Learning on every construction and operating plant except recycled supply (_learn).
         6. construction -> operating after plant_construction_time years.
         7. The technology frontier moves on a year (_advance_frontier).
@@ -873,9 +942,9 @@ class ProcessingStage(SupplyChainStage):
         last_regular = [plant.capacity for plant in self.pools["operating"] if is_regular(plant)]
 
         self.pipeline.age(self.pools, moved)
-        self.pipeline.move(self.pools, "idle", "operating", margin_recovered, pool_ctx, moved)
+        self.pipeline.move(self.pools, "idle", "operating", back_above_switch_off, pool_ctx, moved)
         self.pipeline.move(self.pools, "idle", "closed", after_years(params.max_idle_years), pool_ctx, moved)
-        self.pipeline.move(self.pools, "operating", "idle", negative_margin, pool_ctx, moved)
+        self.pipeline.move(self.pools, "operating", "idle", below_switch_off, pool_ctx, moved)
         self._learn()
         self.pipeline.move(self.pools, "construction", "operating", after_years(params.plant_construction_time),
                            pool_ctx, moved)

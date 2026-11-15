@@ -8,14 +8,19 @@ MINE_DISTRIBUTION_COV = np.array([[ 4.6362, -0.0874],
                                   [-0.0874,  0.0164]])
 MINE_DISTRIBUTION_COST_MIN = 0.0647
 
-MIN_PRICE_FACTOR = 0.95
-SHARPNESS = 500
+# A plant supplies nothing below MIN_PRICE_FACTOR * its cost, and switches on along a smootherstep
+# that reaches its capacity at its cost (plant_quantities)
+MIN_PRICE_FACTOR = 0.8
 
 # Numerical guard only: a plant's total cost can never fall below this fraction of its cost at last
 # year's upstream price, however low an upstream price the solver probes. Without it, a plant with a
 # negative conversion cost would get a negative total cost and the curve would return nan.
 # SupplyChain.solve_prices warns if it binds at a solved price.
 MIN_COST_FACTOR = 0.05
+
+# A stage's market counts as cleared when supply - demand is within this fraction of its capacity.
+# SupplyChain.solve_prices warns otherwise.
+CLEARING_TOLERANCE = 1e-6
 
 # Truncation of a sector's fate curve, in standard deviations past the mean lifetime: what would return
 # later is spread back over the ages kept by the rescaling. A numerical guard, not a model parameter.
@@ -79,8 +84,12 @@ def generate_cost_curve(n_plants, total_capacity=300, cost_bounds=(1000, 5000), 
 def plant_quantities(p, capacities, costs, eta):
     """Per-plant quantities supplied at the given price(s): the plant supply response.
 
-    Each plant switches on steeply around MIN_PRICE_FACTOR * its cost (a logistic with SHARPNESS),
-    and above that supplies capacity * (p / cost)**eta, scaled so it supplies its capacity at p = cost.
+    From its cost up, a plant supplies capacity * (p / cost)**eta, so it supplies its capacity at
+    p = cost. Below MIN_PRICE_FACTOR * cost it supplies nothing. In between, that curve is multiplied
+    by the quintic smootherstep 6t^5 - 15t^4 + 10t^3 of t = (p / cost - MIN_PRICE_FACTOR) /
+    (1 - MIN_PRICE_FACTOR). The smootherstep's slope and curvature are zero at both ends, so supply
+    and its elasticity join the zero and the power-law parts smoothly, and a plant gives about half its
+    capacity midway, at (1 + MIN_PRICE_FACTOR) / 2 * cost.
 
     Args:
         p (array): Prices to evaluate at.
@@ -91,10 +100,10 @@ def plant_quantities(p, capacities, costs, eta):
     Returns:
         array: Quantities per plant, shape (len(p), n_plants).
     """
-    p_arr = np.atleast_1d(np.asarray(p, dtype=float))[:, np.newaxis]
-    l = lambda x: 1.0 / (1.0 + np.exp(-SHARPNESS * (x / (MIN_PRICE_FACTOR * costs) - 1.0)))
-    A = capacities / (l(costs) * costs ** eta)
-    return l(p_arr) * A * p_arr ** eta  # (m, n_plants)
+    ratio = np.atleast_1d(np.asarray(p, dtype=float))[:, np.newaxis]/costs  # (m, n_plants)
+    t = np.clip((ratio - MIN_PRICE_FACTOR)/(1.0 - MIN_PRICE_FACTOR), 0.0, 1.0)
+    ramp = t**3*(6*t**2 - 15*t + 10)
+    return ramp*capacities*ratio**eta
 
 class SupplyCurve:
     def __init__(self, plants, eta=0.1):
@@ -312,14 +321,16 @@ class RecyclingTechnology():
 
 
 class Sector():
-    def __init__(self, name, elasticity, V0, cagr, intensities, phi=1.0, chi=1.0, other_cost=0.0,
+    def __init__(self, name, elasticity, V0, cagr, intensities, phi=1.0, chi=1.0, material_cost_share=1.0,
                  lifetime=None, lifetime_sd=None, collection_rate=1.0, disassembly_rate=1.0, technology=None,
                  recycling_targets=None, history_growth=None):
         """A demand sector (e.g. a product): one driver volume that responds to the price of its
         inputs, drawing material from one or more stages, and whose products come back as end-of-life
         scrap.
 
-        Its input price is P = other_cost + sum over drawn stages e of I_e * p_e, and its volume is
+        Its input price is P = other_cost + sum over drawn stages e of I_e * p_e, where other_cost is
+        the fixed non-material cost per driver unit that makes the materials material_cost_share of P
+        at the first-year base prices. Its volume is
         V = V_nom * (P / P_nom)**elasticity. The curve passes through (P_nom, V_nom): P_nom is the
         input price at the drawn stages' base prices in the first year, and at last year's equilibrium
         prices after that. Stage e draws I_e * V.
@@ -338,8 +349,9 @@ class Sector():
                 Defaults to 1 (constant growth).
             chi (float, optional): Factor by which every intensity has changed by the end of the run.
                 Defaults to 1 (constant intensity).
-            other_cost (float, optional): Non-material cost per driver unit, part of the input price.
-                Defaults to 0.
+            material_cost_share (float, optional): Share of the sector's input price that its materials
+                make up at the base prices (e.g. 0.02 if the drawn materials are 2% of a product's
+                cost). Above 0, at most 1. Defaults to 1 (materials only).
             lifetime (float, optional): Mean product lifetime L in years. Defaults to None (no end of life).
             lifetime_sd (float, optional): Standard deviation of the lifetime. Defaults to
                 params.lifetime_sd_fraction * lifetime.
@@ -359,7 +371,11 @@ class Sector():
         self.cagr = cagr
         self.phi = phi
         self.chi = chi
-        self.other_cost = other_cost
+        if not 0 < material_cost_share <= 1:
+            raise ValueError(f"Sector {name!r}: material_cost_share must be above 0 and at most 1, got {material_cost_share}.")
+        self.material_cost_share = material_cost_share
+        # Set with the first-year anchor (set_base_price)
+        self.other_cost = 0.0
         self.I0 = {stage: float(I) for stage, I in intensities.items()}
         self.k = 1.0
         # Prices of the drawn stages the curve is anchored at, filled in with base prices as the
@@ -414,6 +430,9 @@ class Sector():
         """
         self.prices[stage_name] = base_price
         if set(self.prices) == set(self.I0):
+            # The non-material cost is fixed here, so later material price changes move P by their own share
+            material = sum(I*self.prices[stage] for stage, I in self.intensities.items())
+            self.other_cost = material*(1/self.material_cost_share - 1)
             self.P_nom = self.price(self.prices)
 
     def set_params(self, params):
@@ -548,7 +567,7 @@ class CompositeDemand():
         """The sectors drawing from the stage."""
         return [d for d in self.downstreams if isinstance(d, Sector)]
 
-def cheapest_covering(plants, gap):
+def cheapest_covering(plants, gap, cost):
     """Greedy gap fill: the cheapest plants whose combined capacity covers a gap.
 
     Plants are taken in order of cost until their nameplate capacity reaches the gap, including the
@@ -557,6 +576,7 @@ def cheapest_covering(plants, gap):
     Args:
         plants (list): Candidate plants.
         gap (float): Capacity to cover. Nothing is selected if it is not positive.
+        cost (callable): cost(plant) -> the cost the plants are ranked on.
 
     Returns:
         list: The selected plants, cheapest first.
@@ -564,7 +584,7 @@ def cheapest_covering(plants, gap):
     if gap <= 0 or len(plants) == 0:
         return []
 
-    ordered = sorted(plants, key=lambda plant: plant.cost)
+    ordered = sorted(plants, key=cost)
     capacities = np.array([plant.capacity for plant in ordered], dtype=float)
 
     # Capacity already committed before each plant, so the one straddling the gap is included
@@ -637,7 +657,8 @@ def solve_chain(nodes, parent, p0=None):
         p0 (array, optional): Initial guesses. Defaults to None.
 
     Returns:
-        dict: Dictionnary with SupplyChainStages as keys and their equilibrium prices as values.
+        tuple: (dict of SupplyChainStages to their equilibrium prices, array of each stage's
+            remaining imbalance (supply - demand) / capacity at those prices).
     """
 
     # A price can't sit far below the stage's cheapest plant. For a child, take the cheapest cost at
@@ -659,7 +680,7 @@ def solve_chain(nodes, parent, p0=None):
     # Solve
     sol = least_squares(_residuals, x0, args=(nodes, parent), method="trf", bounds=(lb, np.inf), xtol=1e-12, ftol=1e-12)
     
-    # Return prices and write them to the nodes
+    # The solver stops when its steps get small, which is not proof that the markets cleared, so the
+    # residuals at the answer go back too
     p = np.exp(sol.x)
-    
-    return {n: pi for n, pi in zip(nodes, p)}
+    return {n: pi for n, pi in zip(nodes, p)}, sol.fun

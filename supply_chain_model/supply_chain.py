@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .utils import build_chain, solve_chain, SupplyCurve2D, MIN_COST_FACTOR
+from .utils import build_chain, solve_chain, SupplyCurve2D, MIN_COST_FACTOR, CLEARING_TOLERANCE
 from .supply_chain_stages import MiningStage, ProcessingStage
 
 
@@ -15,19 +15,27 @@ class ModelParams:
     Attributes:
         start_year (int): First model year.
         end_year (int): Last model year.
-        price_smoothing_weight (float): Weight on this year's equilibrium price in the decision price.
-            1 switches smoothing off.
+        price_smoothing (str): How the decision price follows the equilibrium price: "exponential"
+            (weighted by price_smoothing_weight) or "moving_average" (mean of the last
+            moving_average_years equilibrium prices).
+        price_smoothing_weight (float): Weight on this year's equilibrium price in the exponential
+            decision price. 1 switches smoothing off.
+        moving_average_years (int): Years averaged in the moving-average decision price, this year's
+            included. At least 1.
         grade_decline_rate (float): Annual ore-grade decline of producing mines, used by the default grade_fn.
         discount_rate (float): Real discount rate in the mine NPV.
         mine_life (int): Years of production counted in the mine NPV.
         feasibility_time (int): Years a mine spends in "developing".
-        construction_time (int): Years a mine spends in "opening".
+        construction_time (int): Years a mine spends in "opening". At least 1.
         default_reserve_life (float): Reserves of a mine whose data has none, in years of capacity.
         incentive_ratio (float): Target for incentive + developing capacity, as a fraction of the mining
-            stage's production last year.
+            stage's operating capacity.
+        closure_years (int): Years in a row a mine's cost must exceed the decision price before it closes.
         closed_destination (str): Pool a closed mine returns to.
         closed_cooldown (int): Years a mine spends in "closed" before returning.
-        plant_construction_time (int): Years a processing plant spends in "construction".
+        restart_fraction (float): Share of its capex, feasibility_time and construction_time a mine pays
+            again after closing and coming back (times rounded up). Above 0, at most 1.
+        plant_construction_time (int): Years a processing plant spends in "construction". At least 1.
         plant_life (int): Years of production counted in the template plant NPV.
         plant_learning_rate (float): Annual fall in the conversion cost of existing processing plants
             (construction and operating; idle plants don't learn).
@@ -48,7 +56,9 @@ class ModelParams:
     """
     start_year: int = 2024
     end_year: int = 2050
+    price_smoothing: str = "exponential"
     price_smoothing_weight: float = 0.34
+    moving_average_years: int = 3
     grade_decline_rate: float = 0.01
     discount_rate: float = 0.15
     mine_life: int = 20
@@ -56,8 +66,10 @@ class ModelParams:
     construction_time: int = 2
     default_reserve_life: float = 25
     incentive_ratio: float = 0.5
-    closed_destination: str = "developing"
+    closure_years: int = 3
+    closed_destination: str = "resource"
     closed_cooldown: int = 1
+    restart_fraction: float = 0.5
     plant_construction_time: int = 2
     plant_life: int = 25
     plant_learning_rate: float = 0.005
@@ -69,6 +81,21 @@ class ModelParams:
     lifetime_sd_fraction: float = 0.25
     recycling: bool = False
     recycling_cost_percentile: float = 25
+
+    def __post_init__(self):
+        # A mine or plant that passes its NPV gate in year t can produce from year t + 1 at the earliest,
+        # so the NPVs' production years only match the pools for construction times of 1 or more
+        for name in ("construction_time", "plant_construction_time"):
+            if getattr(self, name) < 1:
+                raise ValueError(f"{name} must be at least 1, got {getattr(self, name)}.")
+        if self.closure_years < 1:
+            raise ValueError(f"closure_years must be at least 1, got {self.closure_years}.")
+        if self.moving_average_years < 1:
+            raise ValueError(f"moving_average_years must be at least 1, got {self.moving_average_years}.")
+        if self.price_smoothing not in ("exponential", "moving_average"):
+            raise ValueError(f"price_smoothing must be 'exponential' or 'moving_average', got {self.price_smoothing!r}.")
+        if not 0 < self.restart_fraction <= 1:
+            raise ValueError(f"restart_fraction must be above 0 and at most 1, got {self.restart_fraction}.")
 
 
 class SupplyChain:
@@ -92,6 +119,10 @@ class SupplyChain:
         self.stages, self.parent = build_chain(own_stages[0])
         for stage in self.stages:
             stage.set_params(self.params)
+        # The records and every year's context key plants by uid
+        uids = [plant.uid for stage in self.stages for plants in stage.all_pools().values() for plant in plants]
+        if len(uids) != len(set(uids)):
+            raise ValueError("Two plants share a uid; every plant in the chain needs its own.")
         self.mine_idx = [k for k, s in enumerate(self.stages) if isinstance(s, MiningStage)]
         self.plant_idx = [k for k, s in enumerate(self.stages) if not isinstance(s, MiningStage)]
 
@@ -255,8 +286,9 @@ class SupplyChain:
     def solve_prices(self):
         """Solve for the equilibrium prices of the live stages and write them onto the stages.
 
-        Warns if the MIN_COST_FACTOR cost floor binds at the solved prices, since the floor is only
-        meant to keep the solver's trial prices well defined.
+        Warns if a stage's market did not clear (supply - demand above CLEARING_TOLERANCE of its
+        capacity), and if the MIN_COST_FACTOR cost floor binds at the solved prices, since the floor is
+        only meant to keep the solver's trial prices well defined.
         """
 
         empty = [s.name for s in self.stages if len(s.supply.plants) == 0]
@@ -271,9 +303,17 @@ class SupplyChain:
         p0 = [s.p_eq for s in self.stages]
         p0 = p0 if all(p is not None for p in p0) else None
 
-        res = solve_chain(self.stages, self.parent, p0=p0)
+        res, imbalance = solve_chain(self.stages, self.parent, p0=p0)
         for node, pi in res.items():
             node.p_eq = pi
+
+        for s, r in zip(self.stages, imbalance):
+            if abs(r) > CLEARING_TOLERANCE:
+                # Supply above demand only survives the solve at the price's lower bound
+                why = (" (supply exceeds demand even at the lowest price allowed, half the cheapest cost)"
+                       if r > 0 else "")
+                warnings.warn(f"{self._current_year}: the market of stage {s.name!r} did not clear: supply - "
+                              f"demand = {r:.2e} x its capacity{why}.")
 
         for s in self.stages:
             if isinstance(s.supply, SupplyCurve2D) and s.parent is not None:
@@ -286,22 +326,38 @@ class SupplyChain:
     def _smooth_decision_prices(self):
         """Update every stage's decision price from the price just solved.
 
-        P̄_t = w * p_eq_t + (1 - w) * P̄_{t-1}, with w = params.price_smoothing_weight. In the first year
-        the decision price is p_eq.
+        - "exponential": P̄_t = w * p_eq_t + (1 - w) * P̄_{t-1}, with w = params.price_smoothing_weight.
+        - "moving_average": P̄_t = mean of p_eq over the last moving_average_years years, t included
+          (over the years run so far, early on).
+        In the first year the decision price is p_eq either way.
         """
-        w = self.params.price_smoothing_weight
+        params = self.params
+        if params.price_smoothing == "moving_average":
+            # self.prices holds the years already recorded, all before this one
+            n_past = params.moving_average_years - 1
+            past = sorted(self.prices)[len(self.prices) - n_past:] if n_past > 0 else []
+            for s in self.stages:
+                s.decision_price = float(np.mean([self.prices[y][s.name] for y in past] + [s.p_eq]))
+            return
+        w = params.price_smoothing_weight
         for s in self.stages:
             s.decision_price = s.p_eq if s.decision_price is None else w*s.p_eq + (1 - w)*s.decision_price
 
     def run(self, n_iterations=None, scenario=None):
-        """Run the supply chain simulation from params.start_year.
+        """Run the supply chain simulation from params.start_year. A chain runs once; build a new one
+        (e.g. with chain_from_inputs) for another run.
 
         Args:
             n_iterations (int, optional): Number of years to simulate after the initial one. Defaults to
                 running through params.end_year.
             scenario (callable, optional): Scenario callback ``scenario(chain, t)`` invoked each year after that
-                year's stages are built but before prices are solved. Defaults to None (baseline run).
+                year's stages are built but before prices are solved. It may move plants between pools
+                and change them in place; every supply curve is rebuilt from its operating pool after it.
+                New mines should join through MiningStage.add_plants, which fills in their defaults.
+                Defaults to None (baseline run).
         """
+        if self.stages_history:
+            raise RuntimeError("This chain has already run; build a new chain for another run.")
         if n_iterations is None:
             n_iterations = self.params.end_year - self.params.start_year
 
@@ -321,9 +377,12 @@ class SupplyChain:
                 for stage in self.stages:
                     stage.step(ctx)
 
-            # Scenario hook can mutate this year's stages before they're solved
+            # Scenario hook can mutate this year's stages before they're solved; the curves then follow
+            # the pools again
             if scenario is not None:
                 scenario(self, t)
+                for stage in self.stages:
+                    stage.set_plants(stage.pools["operating"])
 
             self.solve_prices()
             self._smooth_decision_prices()
@@ -374,6 +433,7 @@ class SupplyChain:
                         "stage": stage.name,
                         "pool": pool_name,
                         "uid": plant.uid,
+                        "name": plant.name,
                         "capacity": plant.capacity,
                         "cost": plant.cost,
                         # Only the operating pool actually produces anything
