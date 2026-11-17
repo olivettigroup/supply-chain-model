@@ -160,7 +160,7 @@ class WasteStream(SupplyPlant):
 
 
 class RecycledSupply(SupplyPlant):
-    def __init__(self, stock, cost, uid=None):
+    def __init__(self, stock, cost, uid=None, name=None):
         """End-of-life supply at a processing stage: the stage's whole stock of secondary material from
         the sectors' end of life, offered at a fixed cost. It uses no parent material.
 
@@ -168,8 +168,9 @@ class RecycledSupply(SupplyPlant):
             stock (float): Secondary material available, which is the plant's capacity.
             cost (float): Cost per unit, fixed for the whole run.
             uid (int, optional): Stable identifier. Defaults to the next value of the shared counter.
+            name (str, optional): Label kept in the records. Defaults to None.
         """
-        super().__init__(stock, cost, intensity=0, uid=uid)
+        super().__init__(stock, cost, intensity=0, uid=uid, name=name)
         self.stock = stock
 
     def step(self, ctx):
@@ -898,13 +899,15 @@ class ProcessingStage(SupplyChainStage):
 
     def add_recycled_supply(self, stock):
         """Add the stage's recycled supply to the operating pool. Its cost is the
-        recycling_cost_percentile of the regular operating plants' total costs, set now and kept.
+        recycling_cost_percentile of the regular operating plants' total costs, set now and kept. It is
+        named "<stage> recycled" in the records.
 
         Args:
             stock (float): Secondary material available in the first year.
         """
         costs = [plant.cost for plant in self.pools["operating"] if is_regular(plant)]
-        plant = RecycledSupply(stock, float(np.percentile(costs, self.params.recycling_cost_percentile)))
+        plant = RecycledSupply(stock, float(np.percentile(costs, self.params.recycling_cost_percentile)),
+                               name=f"{self.name} recycled")
         self.pools["operating"].append(plant)
         self.set_plants(self.pools["operating"])
 

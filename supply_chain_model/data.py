@@ -6,7 +6,7 @@ workbook: pandas and openpyxl are only imported by the Excel functions.
 """
 import re
 import warnings
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 
 import numpy as np
 from scipy.optimize import brentq
@@ -65,12 +65,12 @@ SHEETS = {
     },
     "demand_sectors": {
         "sector": ("", "Sector name (e.g. EVs)."),
-        "driver_unit": ("", "Unit of the sector's driver (e.g. vehicles sold)."),
+        "volume_unit": ("", "Unit of the sector's volume (e.g. vehicles sold)."),
         "V0": (NAN, "Driver in the first year."),
         "cagr": (0.0, "Driver growth rate at the start of the run."),
-        "phi": (1.0, "Factor by which driver growth is scaled by end_year (1: constant growth)."),
+        "phi": (1.0, "Factor by which volume growth is scaled by end_year (1: constant growth)."),
         "chi": (1.0, "Factor by which every intensity of the sector has changed by end_year (1: constant)."),
-        "elasticity": (NAN, "Price elasticity of the driver to the sector's input price."),
+        "elasticity": (NAN, "Price elasticity of the volume to the sector's input price."),
         "material_cost_share": (1.0, "Share of the sector's product cost made up by the materials it draws, at the base prices (e.g. 0.02). Above 0, at most 1."),
         "lifetime": (NAN, "Mean product lifetime in years. Blank: no end-of-life flows."),
         "lifetime_sd": (NAN, "Standard deviation of the lifetime. Blank: lifetime_sd_fraction x lifetime."),
@@ -82,8 +82,8 @@ SHEETS = {
     "sector_intensities": {
         "sector": ("", "Sector (from `demand_sectors`)."),
         "stage": ("", "Stage the sector draws material from."),
-        "I0": (NAN, "Material drawn per driver unit in the first year."),
-        "intensity_unit": ("", "Unit of I0, '<stage quantity_unit>/<driver_unit>'. Optional; checked when given."),
+        "I0": (NAN, "Material drawn per volume unit in the first year."),
+        "intensity_unit": ("", "Unit of I0, '<stage quantity_unit>/<volume_unit>'. Optional; checked when given."),
         "recycling_target": ("", "Processing stage the recycled material re-enters. Blank: the stage it was drawn from."),
     },
     "recycling_technologies": {
@@ -105,8 +105,8 @@ TITLES = {
                                    "in any pool. Rename the sheet after the stage; empty plant sheets are ignored."),
     "stage_summaries": ("Stage summaries", "Totals and cost percentiles of a stage's pool, used to fill in the plants "
                                            "the plant sheets lack."),
-    "demand_sectors": ("Demand sectors", "One row per demand sector (e.g. EVs): its driver, growth, elasticity and end of life."),
-    "sector_intensities": ("Sector intensities", "How much each sector draws from each stage per driver unit, and "
+    "demand_sectors": ("Demand sectors", "One row per demand sector (e.g. EVs): its volume, growth, elasticity and end of life."),
+    "sector_intensities": ("Sector intensities", "How much each sector draws from each stage per volume unit, and "
                                                  "where its recycled material goes."),
     "recycling_technologies": ("Recycling technologies", "Recovery rate of each recycling technology for each element."),
     "parameters": ("Parameters", "Model parameters (ModelParams); left-out parameters keep their defaults."),
@@ -669,7 +669,7 @@ def validate_inputs(model_input):
     and a capex_intensity (unless every mine gives its own capex); every processing stage has a
     capex_intensity; parameters are ModelParams fields, with whole numbers for the integer ones; and
     intensity units, where given, read '<parent quantity_unit>/<quantity_unit>' (stages) and
-    '<stage quantity_unit>/<driver_unit>' (sectors), compared after normalising whitespace.
+    '<stage quantity_unit>/<volume_unit>' (sectors), compared after normalising whitespace.
 
     Args:
         model_input (ModelInput): The inputs.
@@ -754,7 +754,7 @@ def validate_inputs(model_input):
         if not _missing(row["recycling_target"]) and row["recycling_target"] not in names:
             raise ValueError(f"{_cell('sector_intensities', i, 'recycling_target')}: {row['recycling_target']!r} is not a stage.")
         if not _missing(row["intensity_unit"]):
-            expected = f"{names[row['stage']]['quantity_unit']}/{sector_rows[row['sector']]['driver_unit']}"
+            expected = f"{names[row['stage']]['quantity_unit']}/{sector_rows[row['sector']]['volume_unit']}"
             if _unit(row["intensity_unit"]) != _unit(expected):
                 raise ValueError(f"{_cell('sector_intensities', i, 'intensity_unit')}: {row['intensity_unit']!r} should read {expected!r}.")
     for i, row in enumerate(sectors):
@@ -811,8 +811,8 @@ def params_from_inputs(model_input):
                           for row in _rows(model_input.parameters) if not _missing(row["value"])})
 
 
-def chain_from_inputs(model_input, params=None):
-    """Build a SupplyChain from ModelInput tables, after validate_inputs.
+def chain_from_inputs(model_input, params=None, **changes):
+    """Build a SupplyChain from ModelInput tables or an input workbook, after validate_inputs.
 
     Mining stages get a SupplyCurve of their operating mines; processing stages a SupplyCurve2D of
     their operating plants quoted at ref_parent_price (a SupplyCurve for a root). Plants in other pools
@@ -821,14 +821,17 @@ def chain_from_inputs(model_input, params=None):
     sectors drawing from it.
 
     Args:
-        model_input (ModelInput): The tables.
+        model_input (ModelInput, str or Path): The tables, or an input workbook, read with load_inputs.
         params (ModelParams, optional): Model parameters. Defaults to the parameters table.
+        **changes: ModelParams fields to change from `params`, e.g. recycling=True.
 
     Returns:
         SupplyChain: The chain, ready to run.
     """
+    if not isinstance(model_input, ModelInput):
+        model_input = load_inputs(model_input)
     validate_inputs(model_input)
-    params = params if params is not None else params_from_inputs(model_input)
+    params = replace(params if params is not None else params_from_inputs(model_input), **changes)
     stages = {row["stage"]: row for row in _rows(model_input.stages)}
     plants = _rows(model_input.plants)
     draws = _rows(model_input.sector_intensities)

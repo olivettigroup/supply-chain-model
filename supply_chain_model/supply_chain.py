@@ -238,11 +238,11 @@ class SupplyChain:
     def demand_df(self):
         """Sector demand as a DataFrame: one row per sector per drawn stage per year.
 
-        Columns: year, sector, stage, nominal_driver (V_nom), driver (V at the solved prices),
-        sector_price (P at the solved prices), p_nom (P_nom), intensity, consumption (intensity *
-        driver, what the sector took from the stage), eol and secondary (that year's end-of-life and
+        Columns: year, sector, stage, nominal_volume (V_nom), volume (V at the solved prices),
+        input_price (P at the solved prices), p_nom (P_nom), intensity, consumption (intensity *
+        volume, what the sector took from the stage), eol and secondary (that year's end-of-life and
         secondary material), and backcast. Backcast rows (backcast = True) cover the years before the
-        run of sectors with a lifetime, with only nominal_driver, intensity and consumption filled in.
+        run of sectors with a lifetime, with only nominal_volume, intensity and consumption filled in.
 
         Returns:
             pandas.DataFrame: The recorded rows.
@@ -405,20 +405,20 @@ class SupplyChain:
         if t == self.params.start_year:
             for sector in self.sectors:
                 for year in sorted(y for y in sector.history if y < t):
-                    driver, intensities = sector.history[year]
+                    volume, intensities = sector.history[year]
                     for name, intensity in intensities.items():
                         self.demand_records.append({
-                            "year": year, "sector": sector.name, "stage": name, "nominal_driver": driver,
-                            "intensity": intensity, "consumption": intensity*driver, "backcast": True,
+                            "year": year, "sector": sector.name, "stage": name, "nominal_volume": volume,
+                            "intensity": intensity, "consumption": intensity*volume, "backcast": True,
                         })
         for sector in self.sectors:
-            driver = sector.volume(prices)
+            volume = sector.volume(prices)
             for name, intensity in sector.intensities.items():
                 self.demand_records.append({
                     "year": t, "sector": sector.name, "stage": name,
-                    "nominal_driver": sector.V, "driver": driver,
-                    "sector_price": sector.price(prices), "p_nom": sector.P_nom,
-                    "intensity": intensity, "consumption": intensity*driver,
+                    "nominal_volume": sector.V, "volume": volume,
+                    "input_price": sector.price(prices), "p_nom": sector.P_nom,
+                    "intensity": intensity, "consumption": intensity*volume,
                     "eol": sector.eol[name], "secondary": sector.secondary[name], "backcast": False,
                 })
 

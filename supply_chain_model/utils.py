@@ -324,12 +324,12 @@ class Sector():
     def __init__(self, name, elasticity, V0, cagr, intensities, phi=1.0, chi=1.0, material_cost_share=1.0,
                  lifetime=None, lifetime_sd=None, collection_rate=1.0, disassembly_rate=1.0, technology=None,
                  recycling_targets=None, history_growth=None):
-        """A demand sector (e.g. a product): one driver volume that responds to the price of its
+        """A demand sector (e.g. a product): one volume that responds to the price of its
         inputs, drawing material from one or more stages, and whose products come back as end-of-life
         scrap.
 
         Its input price is P = other_cost + sum over drawn stages e of I_e * p_e, where other_cost is
-        the fixed non-material cost per driver unit that makes the materials material_cost_share of P
+        the fixed non-material cost per volume unit that makes the materials material_cost_share of P
         at the first-year base prices. Its volume is
         V = V_nom * (P / P_nom)**elasticity. The curve passes through (P_nom, V_nom): P_nom is the
         input price at the drawn stages' base prices in the first year, and at last year's equilibrium
@@ -343,9 +343,9 @@ class Sector():
             elasticity (float): Price elasticity of the sector's volume to its input price.
             V0 (float): Driver volume in the first year (e.g. units sold).
             cagr (float): Driver growth rate at the start of the run.
-            intensities (dict): {stage name: material drawn per driver unit in the first year}.
+            intensities (dict): {stage name: material drawn per volume unit in the first year}.
                 Zero allowed.
-            phi (float, optional): Factor by which driver growth is scaled by the end of the run.
+            phi (float, optional): Factor by which volume growth is scaled by the end of the run.
                 Defaults to 1 (constant growth).
             chi (float, optional): Factor by which every intensity has changed by the end of the run.
                 Defaults to 1 (constant intensity).
@@ -393,7 +393,7 @@ class Sector():
         if unknown:
             raise ValueError(f"Sector {name!r} has recycling targets for stages it doesn't draw from: {sorted(unknown)}.")
         self.recycling_targets = {stage: (recycling_targets or {}).get(stage, stage) for stage in self.I0}
-        # {year: (driver, {stage: intensity})}: backcast years, then each model year's realised volume
+        # {year: (volume, {stage: intensity})}: backcast years, then each model year's realised volume
         self.history = {}
         # Set by set_params: fate-curve ages and weights, and this year's end-of-life flows per drawn stage
         self.ages = np.array([], dtype=int)
@@ -411,7 +411,7 @@ class Sector():
         return self.other_cost + sum(I*prices[stage] for stage, I in self.intensities.items())
 
     def volume(self, prices):
-        """The sector's driver volume at stage prices {stage name: price}. A sector whose input price
+        """The sector's volume at stage prices {stage name: price}. A sector whose input price
         is zero (every intensity and other_cost zero) has nothing to respond to and stays at V_nom."""
         if self.P_nom == 0:
             return self.V
@@ -489,7 +489,7 @@ class Sector():
             self.secondary[stage] = eol*self.collection_rate*self.disassembly_rate*recovery
 
     def step(self, ctx, params):
-        """Sector update for year ctx.year: record last year's realised volume, advance the driver and
+        """Sector update for year ctx.year: record last year's realised volume, advance the volume and
         the intensities, re-anchor the curve at last year's equilibrium prices, then work out this
         year's end of life (_end_of_life).
 
