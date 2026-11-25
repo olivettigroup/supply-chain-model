@@ -1,5 +1,5 @@
-"""Model inputs: the ModelInput tables, synthetic data generation, filling pools from stage summaries,
-validation, building a chain, and Excel input and output.
+"""Model inputs: the ModelInput tables, filling pools from stage summaries, validation, building a chain, and
+Excel input and output. Synthetic test worlds are made in ``worlds.py``, which is not part of the model.
 
 A chain can be built and run from ModelInput tables (plain dicts of numpy arrays) without any
 workbook: pandas and openpyxl are only imported by the Excel functions.
@@ -57,11 +57,15 @@ SHEETS = {
     "stage_summaries": {
         "stage": ("", "Stage whose pool is filled."),
         "pool": ("", "Pool to fill (as in `plants`)."),
-        "total_capacity": (NAN, "Total capacity the pool should have, known plants included."),
+        "total_capacity": (NAN, "Total capacity the pool should have, known plants included. Blank on an operating "
+                                "row: the stage is given at minimum detail and every pool of it is worked out "
+                                "(fill_from_summaries)."),
         "n_plants": (NAN, "Number of plants the pool should have, known plants included."),
         "cost_p10": (NAN, "10th percentile of the pool's plant costs (same basis as `plants`)."),
         "cost_p50": (NAN, "Median plant cost."),
         "cost_p90": (NAN, "90th percentile of the pool's plant costs."),
+        "conversion_p50": (NAN, "Typical (median) conversion cost of a processing stage given at minimum detail, "
+                                "without the material bought."),
     },
     "demand_sectors": {
         "sector": ("", "Sector name (e.g. EVs)."),
@@ -103,8 +107,9 @@ TITLES = {
     "stages": ("Stages", "One row per stage of the chain: its type, its parent and its stage-level inputs."),
     "plants": ("Plants - <stage>", "One sheet per stage, one row per plant (mine, processing plant or waste stream) "
                                    "in any pool. Rename the sheet after the stage; empty plant sheets are ignored."),
-    "stage_summaries": ("Stage summaries", "Totals and cost percentiles of a stage's pool, used to fill in the plants "
-                                           "the plant sheets lack."),
+    "stage_summaries": ("Stage summaries", "Totals and cost percentiles of a stage's pool (or, for a stage given at "
+                                           "minimum detail, a plant count and typical conversion cost), used to fill "
+                                           "in the plants the plant sheets lack."),
     "demand_sectors": ("Demand sectors", "One row per demand sector (e.g. EVs): its volume, growth, elasticity and end of life."),
     "sector_intensities": ("Sector intensities", "How much each sector draws from each stage per volume unit, and "
                                                  "where its recycled material goes."),
@@ -125,9 +130,6 @@ PIPELINES = {"mining": MiningStage.POOLS, "processing": ProcessingStage.POOLS}
 
 # Numerical guard: generated costs never fall below this fraction of their stage's reference price
 MIN_GENERATED_COST_FRACTION = 0.01
-# Highest starting cost of a generated plant, as a multiple of its stage's base price. Below
-# 1 / MIN_PRICE_FACTOR, so even the dearest plant still supplies part of its capacity at the base price.
-MAX_GENERATED_COST_FACTOR = 1.2
 
 
 def _empty(sheet):
@@ -149,7 +151,8 @@ class ModelInput:
         demand_sectors (dict): One row per demand sector.
         sector_intensities (dict): One row per sector and stage it draws from.
         recycling_technologies (dict): One row per technology and element it recovers.
-        stage_summaries (dict): One row per (stage, pool) to fill from totals and cost percentiles.
+        stage_summaries (dict): One row per (stage, pool) to fill from totals and cost percentiles, or per stage
+            given at minimum detail.
         parameters (dict): ModelParams values that differ from the defaults.
     """
     stages: dict
@@ -204,146 +207,6 @@ def _parameter_rows(params):
             for f in fields(ModelParams)]
 
 
-def generate_inputs(topology, targets, params, known_plants=None, seed=None, *, cost_curve_steepness=2.0,
-                    p90_margin=0.2, max_cost_margin=0.02, share_above_price=0.05, reserve_life_range=(15, 40),
-                    incentive_cost_spread=1.5,
-                    resource_years=300, resource_cost_max_factor=3, capex_price_ratio=1.4,
-                    processing_cost_steepness=1.5, plant_capex_conversion_ratio=3.0, capacity_log_sd=0.5):
-    """Synthetic model inputs that start close to a steady state.
-
-    Steps: base quantities bottom-up from the sectors' first-year draws; base prices top-down (the
-    mining price p0, then each processing stage at its template plant's break-even); operating plants
-    drawn to the cost calibration targets and scaled so that supply at the base prices equals the base
-    quantities; then the mine pipeline pools sized by the yearly flow of new capacity the stage needs,
-    and the processing construction pools by demand growth. Known plants are placed first, and only
-    the residual capacity of each (stage, pool) is generated.
-
-    Args:
-        topology (list): One dict per stage, with the `stages` columns: "stage", "type" ("mining" or
-            "processing"), "parent" (None or "" for the root), "intensity" (processing), "eta",
-            "quantity_unit" and "price_unit". A mining stage must be the root.
-        targets (dict): "p0": the mining stage's base price; "conversion_cost": {processing stage:
-            typical (median) conversion cost}; "n_plants": {stage: number of operating plants};
-            "sectors": a list of sector dicts with the `demand_sectors` columns (at least "sector", "V0",
-            "cagr" and "elasticity"), plus "intensities": {stage: I0} and optionally
-            "recycling_targets": {stage: target stage}. Every leaf stage needs a sector drawing from it.
-        params (ModelParams): Model parameters; the pipeline sizes, NPVs and growth rates use them, and
-            they fill the parameters table.
-        known_plants (dict, optional): A plants table of plants that exist in the data. They are kept
-            as given, and generation fills only what they leave missing. Defaults to None.
-        seed (int, optional): Seed of the one random generator used throughout. Defaults to None.
-        cost_curve_steepness (float, optional): P90 / P25 ratio of operating and incentive mine costs.
-        p90_margin (float, optional): The P90 operating mine cost is p0 * (1 - p90_margin).
-        max_cost_margin (float, optional): Every existing plant outside the costliest share_above_price
-            has a total cost of at most (1 - max_cost_margin) times its stage's base price.
-        share_above_price (float, optional): Share of each stage's generated operating capacity that
-            starts above the base price, with costs spread evenly from the base price up to
-            MAX_GENERATED_COST_FACTOR times it (the costliest plants of the drawn curve).
-        reserve_life_range (tuple, optional): Range of the uniform draw of full reserves, in years of
-            capacity.
-        incentive_cost_spread (float, optional): Incentive (and developing) mine costs are capped at
-            incentive_cost_spread * c*, where c* is the break-even mine cost.
-        resource_years (float, optional): Total resource-pool reserves, in years of base production.
-        resource_cost_max_factor (float, optional): Resource mine costs spread from c* up to
-            resource_cost_max_factor * c*.
-        capex_price_ratio (float, optional): Mining capex_intensity = capex_price_ratio * p0.
-        processing_cost_steepness (float, optional): P90 / P25 ratio of processing conversion costs.
-        plant_capex_conversion_ratio (float, optional): Processing capex_intensity =
-            plant_capex_conversion_ratio * median conversion cost.
-        capacity_log_sd (float, optional): Standard deviation of log plant capacity, for every pool
-            (see generate_cost_curve). The copper fit's own is about 2.15; the default 0.5 keeps the
-            largest of ~100 plants at a few percent of the stage. Pass None for the copper fit.
-
-    Returns:
-        ModelInput: The generated tables.
-
-    Raises:
-        ValueError: If the topology isn't a single tree with a mining root (when it has a mining
-            stage), if a leaf has no sector drawing from it, or if incentive_ratio is too small to hold
-            the development pipeline.
-    """
-    rng = np.random.default_rng(seed)
-    specs = {spec["stage"]: dict(spec) for spec in topology}
-    known = _rows(known_plants) if known_plants is not None else []
-    sectors = list(targets["sectors"])
-
-    # Tree structure, top-down order
-    children = {name: [] for name in specs}
-    roots = []
-    for name, spec in specs.items():
-        parent = spec.get("parent") or ""
-        spec["parent"] = parent
-        if parent:
-            children[parent].append(name)
-        else:
-            roots.append(name)
-    if len(roots) != 1:
-        raise ValueError(f"The topology needs exactly one root stage; found {roots}.")
-    for name, spec in specs.items():
-        if spec["type"] == "mining" and spec["parent"]:
-            raise ValueError(f"Mining stage {name!r} has a parent; a mining stage must be the root.")
-    order = [roots[0]]
-    for name in order:
-        order.extend(children[name])
-
-    # 1. Base quantities and demand growth, bottom-up: child stages' draws plus sectors' first-year draws
-    q0, growth = {}, {}
-    for name in reversed(order):
-        flows = [(specs[c]["intensity"]*q0[c], growth[c]) for c in children[name]]
-        flows += [(s["V0"]*s["intensities"][name], s.get("cagr", 0.0)) for s in sectors if name in s["intensities"]]
-        if not flows:
-            raise ValueError(f"Leaf stage {name!r} has no sector drawing from it.")
-        q0[name] = float(sum(f for f, _ in flows))
-        growth[name] = float(sum(f*g for f, g in flows)/q0[name])
-
-    # 2-8. Prices top-down, then each stage's plants
-    price, capex_intensity, plant_rows = {}, {}, []
-    knobs = dict(cost_curve_steepness=cost_curve_steepness, p90_margin=p90_margin, max_cost_margin=max_cost_margin,
-                 share_above_price=share_above_price,
-                 reserve_life_range=reserve_life_range, incentive_cost_spread=incentive_cost_spread,
-                 resource_years=resource_years, resource_cost_max_factor=resource_cost_max_factor,
-                 processing_cost_steepness=processing_cost_steepness,
-                 plant_capex_conversion_ratio=plant_capex_conversion_ratio, capacity_log_sd=capacity_log_sd)
-    for name in order:
-        spec = specs[name]
-        parent_price = price[spec["parent"]] if spec["parent"] else 0.0
-        known_here = [row for row in known if row["stage"] == name]
-        if spec["type"] == "mining":
-            price[name] = targets["p0"]
-            capex_intensity[name] = capex_price_ratio*targets["p0"]
-            plant_rows += _generate_mines(name, spec, q0[name], growth[name], targets["p0"], capex_intensity[name],
-                                          targets["n_plants"][name], known_here, params, rng, **knobs)
-        else:
-            rows, price[name], capex_intensity[name] = _generate_processing(
-                name, spec, q0[name], growth[name], parent_price, targets["conversion_cost"][name],
-                targets["n_plants"][name], known_here, params, rng, **knobs)
-            plant_rows += rows
-
-    drawn = {stage for s in sectors for stage in s["intensities"]}
-    stage_rows = []
-    for name in order:
-        spec = specs[name]
-        parent = spec["parent"]
-        stage_rows.append({
-            **{column: spec[column] for column in SHEETS["stages"] if column in spec},
-            "parent": parent,
-            "intensity_unit": (f"{specs[parent].get('quantity_unit', '')}/{spec.get('quantity_unit', '')}"
-                               if parent else ""),
-            "ref_parent_price": price[parent] if parent else NAN,
-            "capex_intensity": capex_intensity[name],
-            "base_price": price[name] if name in drawn else NAN,
-        })
-
-    sector_rows = [{k: v for k, v in s.items() if k not in ("intensities", "recycling_targets")} for s in sectors]
-    intensity_rows = [{"sector": s["sector"], "stage": stage, "I0": I0,
-                       "recycling_target": s.get("recycling_targets", {}).get(stage, "")}
-                      for s in sectors for stage, I0 in s["intensities"].items()]
-    return ModelInput(stages=_table(stage_rows, "stages"), plants=_table(plant_rows, "plants"),
-                      demand_sectors=_table(sector_rows, "demand_sectors"),
-                      sector_intensities=_table(intensity_rows, "sector_intensities"),
-                      parameters=_table(_parameter_rows(params), "parameters"))
-
-
 def _years_in_pool(n, residence, rng):
     """Desynchronised years_in_pool for plants in a timed pool: uniform on [0, residence - 1]."""
     return rng.integers(0, max(residence, 1), n)
@@ -374,212 +237,6 @@ def _plant_rows(stage, kind, pool, capacities, costs, **columns):
     return rows
 
 
-def _cap_costs(costs, capacities, price, share_above_price, max_cost_margin):
-    """Starting costs of a stage's operating plants, relative to its base price.
-
-    The costliest share_above_price of capacity (every plant whose capacity starts past that share,
-    taken cheapest first) gets costs spread evenly, by rank, from just above the price to
-    MAX_GENERATED_COST_FACTOR * price. Every other plant is capped at (1 - max_cost_margin) * price.
-
-    Args:
-        costs (array): Drawn total costs.
-        capacities (array): The plants' capacities (any scale).
-        price (float): The stage's base price.
-        share_above_price (float): Share of capacity that starts above the price.
-        max_cost_margin (float): Margin below the price of every other plant's cost cap.
-
-    Returns:
-        array: The costs, in the plants' original order.
-    """
-    order = np.argsort(costs)
-    before = (np.cumsum(capacities[order]) - capacities[order])/capacities.sum()
-    tail = order[before >= 1 - share_above_price]
-    capped = np.minimum(costs, (1 - max_cost_margin)*price)
-    capped[tail] = price*np.linspace(1.0, MAX_GENERATED_COST_FACTOR, len(tail) + 1)[1:]
-    return capped
-
-
-def _n_plants(capacity, reference_count, reference_capacity):
-    """Number of plants for a pool: the same average size as the reference pool, at least one if the
-    pool has any capacity."""
-    if capacity <= 0:
-        return 0
-    return max(1, int(round(reference_count*capacity/reference_capacity)))
-
-
-def _place_below(costs, capacities, boundary, capacity_below):
-    """Scale costs so that the cheapest `capacity_below` of capacity costs less than `boundary`.
-
-    The boundary falls between two plants (at the geometric mean of their scaled costs), never on one,
-    so no plant sits exactly at it. If capacity_below is less than the cheapest plant's capacity, the
-    cheapest plant ends up 5% above the boundary.
-    """
-    order = np.argsort(costs)
-    cum = np.cumsum(capacities[order])
-    k = int(np.sum(cum <= capacity_below*(1 + 1e-9)))
-    if k == 0:
-        reference = costs[order[0]]/1.05
-    elif k == len(costs):
-        reference = costs[order[-1]]*1.05
-    else:
-        reference = np.sqrt(costs[order[k - 1]]*costs[order[k]])
-    return costs*boundary/reference
-
-
-def _generate_mines(name, spec, q0, growth, p0, capex_intensity, n_operating, known, params, rng, *,
-                    cost_curve_steepness, p90_margin, max_cost_margin, share_above_price, reserve_life_range,
-                    incentive_cost_spread,
-                    resource_years, resource_cost_max_factor, capacity_log_sd, **_):
-    """Rows of every mine of a mining stage, pool by pool (steps 3-7 of generate_inputs)."""
-    eta = spec["eta"]
-    low_life, high_life = reserve_life_range
-    floor = MIN_GENERATED_COST_FRACTION*p0
-
-    def lives(n):
-        return rng.uniform(low_life, high_life, n)
-
-    # 3. Operating: costs to the calibration targets, capacities scaled so supply(p0) = q0
-    p90 = p0*(1 - p90_margin)
-    capacities, costs = generate_cost_curve(n_operating, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
-                                            cost_quantiles=((25, p90/cost_curve_steepness), (90, p90)))
-    costs = _cap_costs(np.maximum(costs, floor), capacities, p0, share_above_price, max_cost_margin)
-
-    # 4. Reserves: operating mines start partly depleted, spread evenly from nearly empty to full, as in
-    # a pool that has been replaced at a steady rate, so exhaustion runs at that rate from the first year.
-    # Remaining reserves are in years of capacity, so a mine with under a year left supplies only that.
-    operating_lives = lives(n_operating)
-    remaining_years = operating_lives*rng.uniform(0.0, 1.0, n_operating)
-
-    known_operating = [row for row in known if row["pool"] == "operating"]
-    known_supply = sum(float(plant_quantities(
-        p0, np.array([min(row["capacity"], row["reserves"]) if not _missing(row["reserves"]) else row["capacity"]]),
-        np.array([row["cost"]]), eta).sum()) for row in known_operating)
-    unit_supply = float(plant_quantities(p0, capacities*np.minimum(remaining_years, 1.0), costs, eta).sum())
-    scale = (q0 - known_supply)/unit_supply
-    if scale < 0:
-        warnings.warn(f"Known operating mines of {name!r} already supply more than the base quantity; "
-                      "no operating mines are generated.")
-        scale = 0.0
-    capacities = capacities*scale
-    remaining = remaining_years*capacities
-    rows = [{**row, "synthetic": bool(row.get("synthetic", False))} for row in known]
-    if scale > 0:
-        rows += _plant_rows(name, "mine", "operating", capacities, costs, reserves=remaining)
-
-    # 5. Pipeline pools sized by the yearly flow of new capacity
-    K_operating = float(np.sum(capacities)) + _known_capacity(known, "operating")
-    exhaustion = float(np.sum(capacities/operating_lives)/np.sum(capacities)) if scale > 0 else 1.0/np.mean(reserve_life_range)
-    flow = q0*(params.grade_decline_rate + growth + exhaustion)
-    K_opening = flow*params.construction_time
-    K_developing = flow*params.feasibility_time
-    K_incentive = params.incentive_ratio*K_operating - K_developing
-    if K_incentive <= 0:
-        raise ValueError(
-            f"incentive_ratio is too small to hold the development pipeline of {name!r}: it must exceed "
-            f"F * feasibility_time / K_operating = {flow:.4g} * {params.feasibility_time} / {K_operating:.4g} "
-            f"= {flow*params.feasibility_time/K_operating:.4g}, but it is {params.incentive_ratio}.")
-
-    # 6. Break-even cost c* of a new mine at a flat p0
-    def npv_at(cost):
-        mine = Mine(capacity=1.0, cost=cost, reserves=float(np.mean(reserve_life_range)), capex=capex_intensity)
-        return mine_npv(mine, np.full(params.mine_life, p0), params, default_grade_fn)
-    c_star = brentq(npv_at, 1e-6*p0, p0)
-
-    def incentive_curve(capacity):
-        """Mines with the operating curve's steepness, one year's flow of capacity below c*, capped."""
-        n = _n_plants(capacity, n_operating, K_operating)
-        if n == 0:
-            return [], []
-        caps, unit_costs = generate_cost_curve(n, capacity, rng=rng, capacity_log_sd=capacity_log_sd,
-                                               cost_quantiles=((25, 1.0), (90, cost_curve_steepness)))
-        unit_costs = np.maximum(unit_costs, 1e-3)
-        share_below = flow/K_incentive
-        placed = _place_below(unit_costs, caps, c_star, share_below*capacity)
-        return caps, np.minimum(placed, incentive_cost_spread*c_star)
-
-    for pool, target, residence in [("incentive", K_incentive, 0), ("developing", K_developing, params.feasibility_time)]:
-        caps, pool_costs = incentive_curve(_residual(known, pool, target, name))
-        rows += _plant_rows(name, "mine", pool, caps, pool_costs, reserves=lives(len(caps))*caps,
-                            years_in_pool=_years_in_pool(len(caps), residence, rng))
-
-    # Opening mines passed the gate: costs just below c*
-    capacity = _residual(known, "opening", K_opening, name)
-    n = _n_plants(capacity, n_operating, K_operating)
-    if n:
-        caps, _ = generate_cost_curve(n, capacity, rng=rng, capacity_log_sd=capacity_log_sd)
-        rows += _plant_rows(name, "mine", "opening", caps, c_star*rng.uniform(0.9, 1.0, n),
-                            reserves=lives(n)*caps, years_in_pool=_years_in_pool(n, params.construction_time, rng))
-
-    # 7. Resource pool sized by reserves, costs from c* up
-    resource_reserves = resource_years*q0 - sum(row["reserves"] if not _missing(row["reserves"])
-                                                else params.default_reserve_life*row["capacity"]
-                                                for row in known if row["pool"] == "resource")
-    if resource_reserves > 0:
-        # About as many mines per unit of reserves as the operating pool has
-        n = max(1, int(round(n_operating*resource_reserves/(q0*np.mean(reserve_life_range)))))
-        caps, pool_costs = generate_cost_curve(n, 1.0, rng=rng, capacity_log_sd=capacity_log_sd, cost_bounds=(c_star, resource_cost_max_factor*c_star))
-        resource_lives = lives(n)
-        caps = caps*resource_reserves/np.sum(caps*resource_lives)
-        rows += _plant_rows(name, "mine", "resource", caps, pool_costs, reserves=resource_lives*caps)
-    return rows
-
-
-def _generate_processing(name, spec, q0, growth, parent_price, conversion_scale, n_operating, known, params, rng, *,
-                         max_cost_margin, share_above_price, processing_cost_steepness, plant_capex_conversion_ratio,
-                         capacity_log_sd, **_):
-    """Rows of every plant of a processing stage, its base price and its capex intensity (step 3b, 8).
-
-    Returns:
-        tuple: (rows, base price, capex_intensity).
-    """
-    eta = spec["eta"]
-    intensity = spec.get("intensity", 0.0) if spec["parent"] else 0.0
-
-    # 3b. Conversion costs around the scale target; the median is the starting frontier
-    capacities, conversion = generate_cost_curve(n_operating, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
-                                                 cost_quantiles=((25, 1.0), (90, processing_cost_steepness)))
-    conversion = np.maximum(conversion, 1e-3)*conversion_scale/np.median(np.maximum(conversion, 1e-3))
-    frontier = float(np.median(conversion))
-    capex_intensity = plant_capex_conversion_ratio*frontier
-
-    # Base price: the template plant's break-even at flat prices
-    life = params.plant_life
-
-    def npv_at(price):
-        template = SupplyPlant(1.0, frontier, intensity=intensity, capex=capex_intensity)
-        return plant_npv(template, np.full(life, price), np.full(life, parent_price), params)[0]
-    input_cost = intensity*parent_price
-    base_price = brentq(npv_at, input_cost + frontier, input_cost + 20*frontier + 1e-9)
-
-    conversion = np.maximum(conversion, MIN_GENERATED_COST_FRACTION*base_price)
-    totals = _cap_costs(conversion + input_cost, capacities, base_price, share_above_price, max_cost_margin)
-
-    # Capacities scaled so that supply at the base prices equals q0
-    known_operating = [row for row in known if row["pool"] == "operating" and row.get("kind", "plant") != "waste"]
-    known_supply = sum(float(plant_quantities(base_price, np.array([row["capacity"]]), np.array([row["cost"]]), eta).sum())
-                       for row in known_operating)
-    scale = (q0 - known_supply)/float(plant_quantities(base_price, capacities, totals, eta).sum())
-    if scale < 0:
-        warnings.warn(f"Known operating plants of {name!r} already supply more than the base quantity; "
-                      "no operating plants are generated.")
-        scale = 0.0
-    capacities = capacities*scale
-
-    rows = [{**row, "synthetic": bool(row.get("synthetic", False))} for row in known]
-    if scale > 0:
-        rows += _plant_rows(name, "plant", "operating", capacities, totals)
-
-    # 8. Construction pool from base growth, at the frontier
-    K_operating = float(np.sum(capacities)) + _known_capacity(known, "operating")
-    capacity = _residual(known, "construction", growth*K_operating*params.plant_construction_time, name)
-    if capacity > 0 and scale > 0:
-        typical = float(np.median(capacities))
-        n = max(1, int(round(capacity/typical)))
-        rows += _plant_rows(name, "plant", "construction", np.full(n, capacity/n), np.full(n, frontier + input_cost),
-                            years_in_pool=_years_in_pool(n, params.plant_construction_time, rng))
-    return rows, base_price, capex_intensity
-
-
 def _costs_at_percentiles(raw, targets):
     """Map drawn costs onto target percentiles: linear between the draws' own P10, P50 and P90 and the
     targets, and extended beyond them with the end segments' slopes. Never below
@@ -602,33 +259,329 @@ def _costs_at_percentiles(raw, targets):
     return np.maximum(costs, MIN_GENERATED_COST_FRACTION*c50)
 
 
-def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
-    """Fill pools from their stage_summaries rows (direct fill, no steady-state calibration).
+# Settings of the fill-in's rules for a stage given at minimum detail (fill_from_summaries). They follow the shape
+# of worlds.generate_inputs but are kept apart from it: the model's fill-in may change, the test worlds may not.
+MINIMUM_FILL = {
+    "cost_curve_steepness": 2.0,          # P90 / P25 ratio of operating and incentive mine costs
+    "p90_margin": 0.2,                    # the P90 operating mine cost is the price x (1 - p90_margin)
+    "max_cost_margin": 0.02,              # plants outside the costliest share cost at most (1 - this) x the price
+    "share_above_price": 0.05,            # share of operating capacity that starts above the price
+    "max_cost_factor": 1.2,               # dearest starting cost of an operating plant, as a multiple of the price
+    "reserve_life_range": (15, 40),       # range of mines' full reserves, in years of capacity
+    "incentive_cost_spread": 1.5,         # incentive and developing mine costs capped at this x the break-even cost
+    "resource_years": 300,                # resource-pool reserves, in years of base production
+    "resource_cost_max_factor": 3,        # resource mine costs spread from the break-even cost up to this x it
+    "capex_price_ratio": 1.4,             # mining capex_intensity = this x the mining price
+    "processing_cost_steepness": 1.5,     # P90 / P25 ratio of processing conversion costs
+    "plant_capex_conversion_ratio": 3.0,  # processing capex_intensity = this x the median conversion cost
+}
 
-    For each (stage, pool) row, the plants the plants table already has in that pool are kept, and the
-    rest are drawn: total_capacity minus their capacity, in n_plants minus their number of plants (at
-    least one), with sizes from generate_cost_curve and costs placed so that the drawn plants' P10, P50
-    and P90 costs (by plant count) come out at the row's values (_costs_at_percentiles). Plants in timed pools get spread-out
-    years_in_pool. Mines get default reserves (default_reserve_life) when the chain is built.
+
+def _starting_costs(costs, capacities, price):
+    """Starting costs of a minimum-detail stage's operating plants: the costliest share_above_price of capacity spread
+    evenly, by rank, from just above the price to max_cost_factor x the price; every other plant capped at
+    (1 - max_cost_margin) x the price."""
+    order = np.argsort(costs)
+    before = (np.cumsum(capacities[order]) - capacities[order])/capacities.sum()
+    tail = order[before >= 1 - MINIMUM_FILL["share_above_price"]]
+    capped = np.minimum(costs, (1 - MINIMUM_FILL["max_cost_margin"])*price)
+    capped[tail] = price*np.linspace(1.0, MINIMUM_FILL["max_cost_factor"], len(tail) + 1)[1:]
+    return capped
+
+
+def _plant_count(capacity, reference_count, reference_capacity):
+    """Number of plants for a pool: the operating pool's average size, at least one if the pool has any capacity."""
+    if capacity <= 0:
+        return 0
+    return max(1, int(round(reference_count*capacity/reference_capacity)))
+
+
+def _minimum_mines(name, eta, q0, growth, p0, capex_intensity, n_operating, known, params, rng, capacity_log_sd):
+    """New rows of every pool of a mining stage given at minimum detail.
+
+    Operating mines get costs set by the price (P90 at p0 x (1 - p90_margin), P25 cost_curve_steepness times lower)
+    and capacities scaled so supply at p0 meets the stage's base quantity, with reserves partly used; the opening,
+    developing and incentive pools are sized by the yearly flow of new capacity the stage needs, with costs around
+    the break-even cost of a new mine; the resource pool holds resource_years of base production. Pools the known
+    plants already fill get nothing more.
+
+    Args:
+        name (str): The stage.
+        eta (float): The stage's supply elasticity.
+        q0 (float): The stage's base quantity.
+        growth (float): Its demand growth rate at the start.
+        p0 (float): Its price.
+        capex_intensity (float): Capex per unit of annual capacity.
+        n_operating (int): Number of operating mines, known ones included.
+        known (list): Rows of the stage's known plants.
+        params (ModelParams): Model parameters (pipeline times, incentive_ratio, grade decline, NPV settings).
+        rng (numpy.random.Generator): The fill-in's random generator.
+        capacity_log_sd (float): Spread of mine sizes (see generate_cost_curve).
+
+    Returns:
+        list: The new plant rows.
+
+    Raises:
+        ValueError: If incentive_ratio is too small to hold the development pipeline.
+    """
+    k = MINIMUM_FILL
+    low_life, high_life = k["reserve_life_range"]
+
+    def lives(n):
+        return rng.uniform(low_life, high_life, n)
+
+    p90 = p0*(1 - k["p90_margin"])
+    n_new = max(n_operating - sum(p["pool"] == "operating" for p in known), 1)
+    capacities, costs = generate_cost_curve(n_new, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
+                                            cost_quantiles=((25, p90/k["cost_curve_steepness"]), (90, p90)))
+    costs = _starting_costs(np.maximum(costs, MIN_GENERATED_COST_FRACTION*p0), capacities, p0)
+    operating_lives = lives(n_new)
+    remaining_years = operating_lives*rng.uniform(0.0, 1.0, n_new)
+    known_supply = sum(float(plant_quantities(
+        p0, np.array([min(p["capacity"], p["reserves"]) if not _missing(p["reserves"]) else p["capacity"]]),
+        np.array([p["cost"]]), eta).sum()) for p in known if p["pool"] == "operating")
+    unit_supply = float(plant_quantities(p0, capacities*np.minimum(remaining_years, 1.0), costs, eta).sum())
+    scale = (q0 - known_supply)/unit_supply
+    if scale < 0:
+        warnings.warn(f"Known operating mines of {name!r} already supply more than its base quantity; no operating "
+                      "mines are added.")
+        scale = 0.0
+    capacities = capacities*scale
+    rows = _plant_rows(name, "mine", "operating", capacities, costs, reserves=remaining_years*capacities) if scale > 0 else []
+
+    K_operating = float(np.sum(capacities)) + _known_capacity(known, "operating")
+    exhaustion = float(np.sum(capacities/operating_lives)/np.sum(capacities)) if scale > 0 else 1.0/np.mean(k["reserve_life_range"])
+    flow = q0*(params.grade_decline_rate + growth + exhaustion)
+    K_developing = flow*params.feasibility_time
+    K_incentive = params.incentive_ratio*K_operating - K_developing
+    if K_incentive <= 0:
+        raise ValueError(
+            f"incentive_ratio is too small to hold the development pipeline of {name!r}: it must exceed "
+            f"{flow*params.feasibility_time/K_operating:.4g}, but it is {params.incentive_ratio}.")
+
+    def npv_at(cost):
+        mine = Mine(capacity=1.0, cost=cost, reserves=float(np.mean(k["reserve_life_range"])), capex=capex_intensity)
+        return mine_npv(mine, np.full(params.mine_life, p0), params, default_grade_fn)
+    c_star = brentq(npv_at, 1e-6*p0, p0)
+
+    def incentive_curve(capacity):
+        n = _plant_count(capacity, n_operating, K_operating)
+        if n == 0:
+            return [], []
+        caps, unit_costs = generate_cost_curve(n, capacity, rng=rng, capacity_log_sd=capacity_log_sd,
+                                               cost_quantiles=((25, 1.0), (90, k["cost_curve_steepness"])))
+        unit_costs = np.maximum(unit_costs, 1e-3)
+        # One year's flow of capacity costs less than c*, so about that much opens each year at the price
+        order = np.argsort(unit_costs)
+        cum = np.cumsum(caps[order])
+        below = int(np.sum(cum <= flow/K_incentive*capacity*(1 + 1e-9)))
+        if below == 0:
+            reference = unit_costs[order[0]]/1.05
+        elif below == len(unit_costs):
+            reference = unit_costs[order[-1]]*1.05
+        else:
+            reference = np.sqrt(unit_costs[order[below - 1]]*unit_costs[order[below]])
+        return caps, np.minimum(unit_costs*c_star/reference, k["incentive_cost_spread"]*c_star)
+
+    for pool, target, residence in [("incentive", K_incentive, 0), ("developing", K_developing, params.feasibility_time)]:
+        caps, pool_costs = incentive_curve(_residual(known, pool, target, name))
+        rows += _plant_rows(name, "mine", pool, caps, pool_costs, reserves=lives(len(caps))*caps,
+                            years_in_pool=_years_in_pool(len(caps), residence, rng))
+    capacity = _residual(known, "opening", flow*params.construction_time, name)
+    n = _plant_count(capacity, n_operating, K_operating)
+    if n:
+        caps, _ = generate_cost_curve(n, capacity, rng=rng, capacity_log_sd=capacity_log_sd)
+        rows += _plant_rows(name, "mine", "opening", caps, c_star*rng.uniform(0.9, 1.0, n),
+                            reserves=lives(n)*caps, years_in_pool=_years_in_pool(n, params.construction_time, rng))
+    resource_reserves = k["resource_years"]*q0 - sum(p["reserves"] if not _missing(p["reserves"])
+                                                     else params.default_reserve_life*p["capacity"]
+                                                     for p in known if p["pool"] == "resource")
+    if resource_reserves > 0:
+        n = max(1, int(round(n_operating*resource_reserves/(q0*np.mean(k["reserve_life_range"])))))
+        caps, pool_costs = generate_cost_curve(n, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
+                                               cost_bounds=(c_star, k["resource_cost_max_factor"]*c_star))
+        resource_lives = lives(n)
+        caps = caps*resource_reserves/np.sum(caps*resource_lives)
+        rows += _plant_rows(name, "mine", "resource", caps, pool_costs, reserves=resource_lives*caps)
+    return rows
+
+
+def _minimum_processing(name, eta, intensity, q0, growth, parent_price, conversion_p50, n_operating, known, params,
+                        rng, capacity_log_sd, base_price=None, capex_intensity=None):
+    """New rows of every pool of a processing stage given at minimum detail, with its price and capex intensity.
+
+    Operating plants get conversion costs spread around conversion_p50 (P90 processing_cost_steepness times the P25),
+    total costs at parent_price, and capacities scaled so supply at the stage's price meets its base quantity; the
+    construction pool holds base growth x operating capacity x plant_construction_time, at the typical cost. The
+    price, unless given, is the break-even price of a plant at the median conversion cost over plant_life.
+
+    Args:
+        name (str): The stage.
+        eta (float): The stage's supply elasticity.
+        intensity (float): Parent material per unit of output (0 for a root).
+        q0 (float): The stage's base quantity.
+        growth (float): Its demand growth rate at the start.
+        parent_price (float): The parent's price, at which total costs are quoted.
+        conversion_p50 (float): Typical conversion cost.
+        n_operating (int): Number of operating plants, known ones included.
+        known (list): Rows of the stage's known plants.
+        params (ModelParams): Model parameters (plant life, construction time, NPV settings).
+        rng (numpy.random.Generator): The fill-in's random generator.
+        capacity_log_sd (float): Spread of plant sizes (see generate_cost_curve).
+        base_price (float, optional): The stage's price, if given.
+        capex_intensity (float, optional): Its capex per unit of annual capacity, if given; else
+            plant_capex_conversion_ratio x the median conversion cost.
+
+    Returns:
+        tuple: (new plant rows, the stage's price, its capex intensity).
+    """
+    k = MINIMUM_FILL
+    n_new = max(n_operating - sum(p["pool"] == "operating" and p.get("kind", "plant") != "waste" for p in known), 1)
+    capacities, conversion = generate_cost_curve(n_new, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
+                                                 cost_quantiles=((25, 1.0), (90, k["processing_cost_steepness"])))
+    conversion = np.maximum(conversion, 1e-3)
+    conversion = conversion*conversion_p50/np.median(conversion)
+    frontier = float(np.median(conversion))
+    if capex_intensity is None:
+        capex_intensity = k["plant_capex_conversion_ratio"]*frontier
+    input_cost = intensity*parent_price
+    if base_price is None:
+        def npv_at(price):
+            template = SupplyPlant(1.0, frontier, intensity=intensity, capex=capex_intensity)
+            return plant_npv(template, np.full(params.plant_life, price), np.full(params.plant_life, parent_price), params)[0]
+        base_price = brentq(npv_at, input_cost + frontier, input_cost + 20*frontier + 1e-9)
+    conversion = np.maximum(conversion, MIN_GENERATED_COST_FRACTION*base_price)
+    totals = _starting_costs(conversion + input_cost, capacities, base_price)
+    known_supply = sum(float(plant_quantities(base_price, np.array([p["capacity"]]), np.array([p["cost"]]), eta).sum())
+                       for p in known if p["pool"] == "operating" and p.get("kind", "plant") != "waste")
+    scale = (q0 - known_supply)/float(plant_quantities(base_price, capacities, totals, eta).sum())
+    if scale < 0:
+        warnings.warn(f"Known operating plants of {name!r} already supply more than its base quantity; no operating "
+                      "plants are added.")
+        scale = 0.0
+    capacities = capacities*scale
+    rows = _plant_rows(name, "plant", "operating", capacities, totals) if scale > 0 else []
+    K_operating = float(np.sum(capacities)) + _known_capacity(known, "operating")
+    capacity = _residual(known, "construction", growth*K_operating*params.plant_construction_time, name)
+    if capacity > 0 and scale > 0:
+        n = max(1, int(round(capacity/float(np.median(capacities)))))
+        rows += _plant_rows(name, "plant", "construction", np.full(n, capacity/n), np.full(n, frontier + input_cost),
+                            years_in_pool=_years_in_pool(n, params.plant_construction_time, rng))
+    return rows, float(base_price), float(capex_intensity)
+
+
+def _fill_minimum(model_input, stages, minimum, plants, params, rng, capacity_log_sd):
+    """Plant rows of every stage given at minimum detail (see fill_from_summaries), working down the chain.
+
+    Each stage's base quantity and starting growth are worked out bottom-up: its sectors' first-year draws plus its
+    child stages' base quantities times their intensities, and their growth weighted by those flows. The stages'
+    worked-out capex_intensity and ref_parent_price, and base_price where sectors draw from them, are written into
+    ``stages`` in place.
+
+    Args:
+        model_input (ModelInput): The inputs (sectors and their draws).
+        stages (dict): {stage name: its row of the stages table}; changed in place.
+        minimum (dict): {stage name: its operating stage-summary row without a total capacity}.
+        plants (list): Rows of every plant known or already drawn.
+        params (ModelParams): Model parameters.
+        rng (numpy.random.Generator): The fill-in's random generator.
+        capacity_log_sd (float): Spread of plant sizes (see generate_cost_curve).
+
+    Returns:
+        list: The new plant rows.
+
+    Raises:
+        ValueError: If a minimum-detail mining stage has no base_price, or a minimum-detail processing stage's
+            parent has no price to quote its costs at.
+    """
+    children = {name: [n for n, r in stages.items() if not _missing(r["parent"]) and r["parent"] == name] for name in stages}
+    order = [next(n for n, r in stages.items() if _missing(r["parent"]))]
+    for name in order:
+        order.extend(children[name])
+    sectors = {r["sector"]: r for r in _rows(model_input.demand_sectors)}
+    draws = _rows(model_input.sector_intensities)
+    q0, growth = {}, {}
+    for name in reversed(order):
+        flows = [(float(stages[c]["intensity"])*q0[c], growth[c]) for c in children[name]]
+        flows += [(float(sectors[d["sector"]]["V0"])*float(d["I0"]), float(sectors[d["sector"]]["cagr"]))
+                  for d in draws if d["stage"] == name]
+        q0[name] = float(sum(f for f, _ in flows))
+        growth[name] = float(sum(f*g for f, g in flows)/q0[name]) if q0[name] > 0 else 0.0
+
+    drawn_from = {d["stage"] for d in draws}
+    price = {name: float(r["base_price"]) for name, r in stages.items() if not _missing(r["base_price"])}
+    rows = []
+    for name in order:
+        if name not in minimum:
+            continue
+        row, n = stages[name], int(minimum[name]["n_plants"])
+        known = [p for p in plants if p["stage"] == name]
+        if row["type"] == "mining":
+            if name not in price:
+                raise ValueError(f"Stage summaries: mining stage {name!r} is given at minimum detail, so it needs a "
+                                 "base_price (its price in the first year).")
+            capex = _value(row["capex_intensity"], MINIMUM_FILL["capex_price_ratio"]*price[name])
+            rows += _minimum_mines(name, float(row["eta"]), q0[name], growth[name], price[name], capex, n, known,
+                                   params, rng, capacity_log_sd)
+            row["capex_intensity"] = capex
+            continue
+        parent = row["parent"]
+        parent_price = 0.0 if _missing(parent) else _value(row["ref_parent_price"], price.get(parent))
+        if parent_price is None:
+            raise ValueError(f"Stage summaries: processing stage {name!r} is given at minimum detail, so its parent "
+                             f"{parent!r} needs a base_price or a minimum-detail row of its own.")
+        new, price[name], capex = _minimum_processing(
+            name, float(row["eta"]), float(_value(row["intensity"], 0.0)), q0[name], growth[name], parent_price,
+            float(minimum[name]["conversion_p50"]), n, known, params, rng, capacity_log_sd,
+            base_price=price.get(name), capex_intensity=_value(row["capex_intensity"]))
+        rows += new
+        row.update(capex_intensity=capex, ref_parent_price=parent_price if not _missing(parent) else NAN)
+        if name in drawn_from:
+            row["base_price"] = price[name]
+    return rows
+
+
+def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
+    """Fill pools from their stage_summaries rows, and work out the stages given at minimum detail.
+
+    A row with a total capacity fills its (stage, pool) directly, without steady-state calibration: the plants the
+    plants table already has in that pool are kept, and the rest are drawn: total_capacity minus their capacity, in
+    n_plants minus their number of plants (at least one), with sizes from generate_cost_curve and costs placed so
+    that the drawn plants' P10, P50 and P90 costs (by plant count) come out at the row's values
+    (_costs_at_percentiles). Plants in timed pools get spread-out years_in_pool.
+
+    An operating row without a total capacity gives its stage at minimum detail: a plant count, and for a processing
+    stage its typical conversion cost (conversion_p50); the mining stage's price is its base_price. Such stages are
+    worked out down the chain (_fill_minimum): price, capex intensity, operating plants scaled so supply at the price
+    meets the stage's base quantity, and pipeline pools sized by growth (_minimum_mines, _minimum_processing),
+    keeping known plants and the pools other rows fill.
+
+    Mines get default reserves (default_reserve_life) when the chain is built.
 
     Args:
         model_input (ModelInput): The inputs.
-        params (ModelParams): Model parameters; the residence times of the timed pools.
+        params (ModelParams): Model parameters; the residence times of the timed pools, and the pipeline and NPV
+            settings of minimum-detail stages.
         seed (int, optional): Seed of the random generator. Defaults to None.
         capacity_log_sd (float, optional): Spread of plant sizes (see generate_cost_curve). Defaults to 0.5.
 
     Returns:
-        ModelInput: The inputs with the drawn plants added to `plants`.
+        ModelInput: The inputs with the drawn plants added to `plants`, and the stage numbers worked out for
+        minimum-detail stages in `stages`.
     """
     rng = np.random.default_rng(seed)
-    types = dict(zip(model_input.stages["stage"], model_input.stages["type"]))
+    stages = {row["stage"]: row for row in _rows(model_input.stages)}
     plants = _rows(model_input.plants)
+    summaries = _rows(model_input.stage_summaries)
+    minimum = {r["stage"]: r for r in summaries if r["pool"] == "operating" and _missing(r["total_capacity"])}
     residence = {"developing": params.feasibility_time, "opening": params.construction_time,
                  "closed": params.closed_cooldown, "construction": params.plant_construction_time,
                  "idle": params.max_idle_years}
     drawn = []
-    for row in _rows(model_input.stage_summaries):
+    for row in summaries:
         name, pool = row["stage"], row["pool"]
+        if name in minimum and pool == "operating":
+            continue
         known = [p for p in plants if p["stage"] == name and p["pool"] == pool]
         capacity = _residual(known, pool, float(row["total_capacity"]), name)
         if capacity <= 0:
@@ -636,11 +589,14 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
         n = max(int(row["n_plants"]) - len(known), 1)
         caps, raw = generate_cost_curve(n, capacity, rng=rng, capacity_log_sd=capacity_log_sd)
         costs = _costs_at_percentiles(raw, (row["cost_p10"], row["cost_p50"], row["cost_p90"]))
-        kind = "mine" if types[name] == "mining" else "plant"
+        kind = "mine" if stages[name]["type"] == "mining" else "plant"
         drawn += _plant_rows(name, kind, pool, caps, costs,
                              years_in_pool=_years_in_pool(n, residence.get(pool, 0), rng))
+    if minimum:
+        drawn += _fill_minimum(model_input, stages, minimum, plants + drawn, params, rng, capacity_log_sd)
     return ModelInput(**{**{f.name: getattr(model_input, f.name) for f in fields(ModelInput)},
-                         "plants": _table(plants + drawn, "plants")})
+                         "plants": _table(plants + drawn, "plants"),
+                         "stages": _table(list(stages.values()), "stages")})
 
 
 def _cell(sheet, i, column, rows=None):
@@ -660,7 +616,8 @@ def validate_inputs(model_input):
     """Check that ModelInput tables describe a chain that can be built.
 
     Checks: the stages form one tree with a mining stage, if any, at the root, and every stage has a
-    positive eta; plants and stage summaries name real stages, pools and kinds, with positive costs,
+    positive eta; plants and stage summaries name real stages, pools and kinds, with positive costs (a stage
+    summary given at minimum detail needs only a plant count, and a typical conversion cost for processing),
     non-negative capacities (positive except for waste streams), positive mine grades, and non-negative
     capex and reserves; every sector's material_cost_share is above 0 and at most 1; every leaf has a
     sector drawing from it, every stage with sectors has a base_price, every sector draws from at least
@@ -718,6 +675,14 @@ def validate_inputs(model_input):
             if row["pool"] not in PIPELINES[names[row["stage"]]["type"]]:
                 raise ValueError(f"{_cell(sheet, i, 'pool', rows)}: {row['pool']!r} is not a pool of a "
                                  f"{names[row['stage']]['type']} stage.")
+            if sheet == "stage_summaries" and row["pool"] == "operating" and _missing(row["total_capacity"]):
+                # A stage given at minimum detail: a plant count, and a typical conversion cost for processing
+                if _missing(row["n_plants"]) or row["n_plants"] < 1:
+                    raise ValueError(f"{_cell(sheet, i, 'n_plants')}: must be given and at least 1.")
+                if names[row["stage"]]["type"] == "processing" and (_missing(row["conversion_p50"]) or row["conversion_p50"] <= 0):
+                    raise ValueError(f"{_cell(sheet, i, 'conversion_p50')}: a processing stage given without a total "
+                                     "capacity needs a positive typical conversion cost.")
+                continue
             # The supply curve divides by costs, so they must be positive
             for column in ("cost", "cost_p10", "cost_p50", "cost_p90"):
                 if column in row and (_missing(row[column]) or row[column] <= 0):
