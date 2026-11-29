@@ -37,6 +37,7 @@ SHEETS = {
         "ref_parent_price": (NAN, "Parent price at which the stage's plant costs in `plants` are quoted (processing stages with a parent)."),
         "capex_intensity": (NAN, "Capex of new capacity per unit of annual capacity. Required for processing stages, and for mining stages unless every mine gives its own capex."),
         "base_price": (NAN, "The stage's price at which the V0 of the sectors drawing from it apply. Required when sectors draw from the stage."),
+        "production": (NAN, "Observed production in the first year, in quantity_unit per year, where data give it. Optional; test worlds report it, and the chain doesn't read it."),
     },
     "plants": {
         "stage": ("", "Stage the plant belongs to."),

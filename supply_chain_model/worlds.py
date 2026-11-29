@@ -23,7 +23,7 @@ from .utils import generate_cost_curve, plant_quantities
 MAX_GENERATED_COST_FACTOR = 1.2
 
 
-def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.0, seed=None):
+def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.0, production_error=0.0, seed=None):
     """What a data-poor mineral would give of a complete world: known large plants, a stage-summary row per pool
     for the rest, and some stages at minimum detail only, with the errors such aggregates carry.
 
@@ -40,7 +40,9 @@ def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.
 
     The costs of a row are scaled together by a factor drawn uniformly within ``cost_error`` of 1, and the number
     of plants by a factor drawn log-uniformly between ``1/count_error`` and ``count_error`` (at least one plant
-    besides the known ones); total capacities are given exactly. Waste streams and every other table stay as given.
+    besides the known ones); total capacities are given exactly. Each stage's observed ``production`` stays, scaled
+    by a factor drawn uniformly within ``production_error`` of 1 (drawn after the other errors, so it leaves them
+    unchanged). Waste streams and every other table stay as given.
 
     Args:
         model_input (ModelInput): A complete world, e.g. from ``generate_inputs``.
@@ -48,16 +50,19 @@ def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.
             known plants (a plant is kept if the capacity before it is below the share). A dict gives it by stage
             name or by stage type ("mining", "processing"), the name first; stages it doesn't name keep none.
             Defaults to 0: all hidden.
-        minimum (iterable, optional): Stages given at minimum detail, by name, by type, or "middle" for every
-            processing stage that feeds another stage. Defaults to none.
+        minimum (iterable or str, optional): Stages given at minimum detail, by name, by type, or "middle" for every
+            processing stage that feeds another stage; a single string is one item. Defaults to none.
         cost_error (float, optional): Largest relative error of a row's costs. Defaults to 0.
         count_error (float, optional): Largest factor by which a row's number of plants is off. Defaults to 1.
+        production_error (float, optional): Largest relative error of a stage's observed production. Defaults to 0.
         seed (int, optional): Seed of the errors' random draws. Defaults to None.
 
     Returns:
         ModelInput: The world cut down, ready for ``fill_from_summaries``.
     """
     rng = np.random.default_rng(seed)
+    if isinstance(minimum, str):
+        minimum = (minimum,)
     stages = {row["stage"]: dict(row) for row in _rows(model_input.stages)}
     feeds = {row["parent"] for row in stages.values() if not _missing(row["parent"])}
     at_minimum = {name for name, row in stages.items()
@@ -116,6 +121,10 @@ def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.
             row["capex_intensity"] = NAN
         else:
             row.update(base_price=NAN, ref_parent_price=NAN, capex_intensity=NAN)
+    if production_error:
+        for row in stages.values():
+            if not _missing(row.get("production")):
+                row["production"] = float(row["production"])*rng.uniform(1 - production_error, 1 + production_error)
     tables = {name: getattr(model_input, name) for name in model_input.__dataclass_fields__}
     tables.update(stages=_table(list(stages.values()), "stages"), plants=_table(kept, "plants"),
                   stage_summaries=_table(summaries, "stage_summaries"))
@@ -250,6 +259,7 @@ def generate_inputs(topology, targets, params, known_plants=None, seed=None, *, 
             "ref_parent_price": price[parent] if parent else NAN,
             "capex_intensity": capex_intensity[name],
             "base_price": price[name] if name in drawn else NAN,
+            "production": q0[name],   # supply at the base prices equals the base quantity
         })
 
     sector_rows = [{k: v for k, v in s.items() if k not in ("intensities", "recycling_targets")} for s in sectors]
