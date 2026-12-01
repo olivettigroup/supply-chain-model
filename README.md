@@ -1,6 +1,6 @@
 # Supply Chain Model
 
-This model allows to build any supply chain tree. Example code can be found in a notebook in the repository.
+This model allows to build any supply chain, including stages that buy from several parent stages. Example code can be found in a notebook in the repository.
 
 ## Installation
 Running this code will require a python installation along with conda. To start, import this repository on your machine. Navigate to the main folder and use the line below to create an environment called supply_chain_model:

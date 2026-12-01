@@ -35,8 +35,9 @@ def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.
 
     A stage in ``minimum`` keeps no plants and no pool rows. Its one operating row gives only the number of
     operating plants and, for a processing stage, their median conversion cost (``conversion_p50``: total cost less
-    intensity x ``ref_parent_price``); the stage's ``capex_intensity`` is blanked, and so are a processing stage's
-    ``base_price`` and ``ref_parent_price``, while the mining stage keeps (or is given) its price as ``base_price``.
+    the sum of intensity x ``ref_parent_price`` over its stage inputs); the stage's ``capex_intensity`` is blanked,
+    and so are a processing stage's ``base_price`` and its stage inputs' ``ref_parent_price``, while the mining stage
+    keeps (or is given) its price as ``base_price``.
 
     The costs of a row are scaled together by a factor drawn uniformly within ``cost_error`` of 1, and the number
     of plants by a factor drawn log-uniformly between ``1/count_error`` and ``count_error`` (at least one plant
@@ -59,7 +60,8 @@ def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.
     """
     rng = np.random.default_rng(seed)
     stages = {row["stage"]: dict(row) for row in _rows(model_input.stages)}
-    feeds = {row["parent"] for row in stages.values() if not _missing(row["parent"])}
+    inputs = _rows(model_input.stage_inputs)
+    feeds = {row["parent"] for row in inputs}
     at_minimum = {name for name, row in stages.items()
                   if name in minimum or row["type"] in minimum or ("middle" in minimum and row["type"] == "processing"
                                                                     and name in feeds)}
@@ -86,7 +88,7 @@ def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.
                 row = stages[stage]
                 conversion = NAN
                 if row["type"] == "processing":
-                    input_cost = float(row["intensity"])*float(row["ref_parent_price"]) if not _missing(row["parent"]) else 0.0
+                    input_cost = sum(float(r["intensity"])*float(r["ref_parent_price"]) for r in inputs if r["stage"] == stage)
                     conversion = float(np.median([p["cost"] - input_cost for p in members]))*cost_factor()
                 summaries.append({"stage": stage, "pool": "operating", "total_capacity": NAN, "n_plants": count(len(members)),
                                   "cost_p10": NAN, "cost_p50": NAN, "cost_p90": NAN, "conversion_p50": conversion})
@@ -101,24 +103,28 @@ def hide(model_input, keep_share=0.0, minimum=(), cost_error=0.0, count_error=1.
             summaries.append({"stage": stage, "pool": pool, "total_capacity": total, "n_plants": len(known) + count(len(hidden)),
                               "cost_p10": costs[0], "cost_p50": costs[1], "cost_p90": costs[2], "conversion_p50": NAN})
     kept += [p for p in plants if p["kind"] == "waste"]
-    # The price a minimum-detail stage's costs are quoted at is given as its parent's base_price (and the mining
+    # The prices a minimum-detail stage's costs are quoted at are given as its parents' base_price (and the mining
     # stage's own price as its base_price), before the stage's own numbers are blanked
     for name in at_minimum:
         row = stages[name]
-        quoted = [r for r in stages.values() if r["parent"] == name and not _missing(r["ref_parent_price"])]
+        quoted = [r for r in inputs if r["parent"] == name and not _missing(r["ref_parent_price"])]
         if row["type"] == "mining" and _missing(row["base_price"]) and quoted:
             row["base_price"] = quoted[0]["ref_parent_price"]
-        if not _missing(row["parent"]) and _missing(stages[row["parent"]]["base_price"]):
-            stages[row["parent"]]["base_price"] = row["ref_parent_price"]
+        for r in inputs:
+            if r["stage"] == name and _missing(stages[r["parent"]]["base_price"]):
+                stages[r["parent"]]["base_price"] = r["ref_parent_price"]
     for name in at_minimum:
         row = stages[name]
         if row["type"] == "mining":
             row["capex_intensity"] = NAN
         else:
-            row.update(base_price=NAN, ref_parent_price=NAN, capex_intensity=NAN)
+            row.update(base_price=NAN, capex_intensity=NAN)
+            for r in inputs:
+                if r["stage"] == name:
+                    r["ref_parent_price"] = NAN
     tables = {name: getattr(model_input, name) for name in model_input.__dataclass_fields__}
-    tables.update(stages=_table(list(stages.values()), "stages"), plants=_table(kept, "plants"),
-                  stage_summaries=_table(summaries, "stage_summaries"))
+    tables.update(stages=_table(list(stages.values()), "stages"), stage_inputs=_table(inputs, "stage_inputs"),
+                  plants=_table(kept, "plants"), stage_summaries=_table(summaries, "stage_summaries"))
     return ModelInput(**tables)
 
 
@@ -137,9 +143,9 @@ def generate_inputs(topology, targets, params, known_plants=None, seed=None, *, 
     the residual capacity of each (stage, pool) is generated.
 
     Args:
-        topology (list): One dict per stage, with the `stages` columns: "stage", "type" ("mining" or
-            "processing"), "parent" (None or "" for the root), "intensity" (processing), "eta",
-            "quantity_unit" and "price_unit". A mining stage must be the root.
+        topology (list): One dict per stage, with the `stages` columns "stage", "type" ("mining" or
+            "processing"), "eta", "quantity_unit" and "price_unit", and its one parent: "parent" (None
+            or "" for the root) and "intensity" (processing). A mining stage must be the root.
         targets (dict): "p0": the mining stage's base price; "conversion_cost": {processing stage:
             typical (median) conversion cost}; "n_plants": {stage: number of operating plants};
             "sectors": a list of sector dicts with the `demand_sectors` columns (at least "sector", "V0",
@@ -238,25 +244,28 @@ def generate_inputs(topology, targets, params, known_plants=None, seed=None, *, 
             plant_rows += rows
 
     drawn = {stage for s in sectors for stage in s["intensities"]}
-    stage_rows = []
+    stage_rows, input_rows = [], []
     for name in order:
         spec = specs[name]
         parent = spec["parent"]
         stage_rows.append({
             **{column: spec[column] for column in SHEETS["stages"] if column in spec},
-            "parent": parent,
-            "intensity_unit": (f"{specs[parent].get('quantity_unit', '')}/{spec.get('quantity_unit', '')}"
-                               if parent else ""),
-            "ref_parent_price": price[parent] if parent else NAN,
             "capex_intensity": capex_intensity[name],
             "base_price": price[name] if name in drawn else NAN,
         })
+        if parent:
+            input_rows.append({
+                "stage": name, "parent": parent, "intensity": spec.get("intensity", 0.0),
+                "intensity_unit": f"{specs[parent].get('quantity_unit', '')}/{spec.get('quantity_unit', '')}",
+                "ref_parent_price": price[parent],
+            })
 
     sector_rows = [{k: v for k, v in s.items() if k not in ("intensities", "recycling_targets")} for s in sectors]
     intensity_rows = [{"sector": s["sector"], "stage": stage, "I0": I0,
                        "recycling_target": s.get("recycling_targets", {}).get(stage, "")}
                       for s in sectors for stage, I0 in s["intensities"].items()]
-    return ModelInput(stages=_table(stage_rows, "stages"), plants=_table(plant_rows, "plants"),
+    return ModelInput(stages=_table(stage_rows, "stages"), stage_inputs=_table(input_rows, "stage_inputs"),
+                      plants=_table(plant_rows, "plants"),
                       demand_sectors=_table(sector_rows, "demand_sectors"),
                       sector_intensities=_table(intensity_rows, "sector_intensities"),
                       parameters=_table(_parameter_rows(params), "parameters"))
@@ -421,7 +430,7 @@ def _generate_processing(name, spec, q0, growth, parent_price, conversion_scale,
         tuple: (rows, base price, capex_intensity).
     """
     eta = spec["eta"]
-    intensity = spec.get("intensity", 0.0) if spec["parent"] else 0.0
+    intensities = {spec["parent"]: spec.get("intensity", 0.0)} if spec["parent"] else {}
 
     # 3b. Conversion costs around the scale target; the median is the starting frontier
     capacities, conversion = generate_cost_curve(n_operating, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
@@ -434,9 +443,9 @@ def _generate_processing(name, spec, q0, growth, parent_price, conversion_scale,
     life = params.plant_life
 
     def npv_at(price):
-        template = SupplyPlant(1.0, frontier, intensity=intensity, capex=capex_intensity)
-        return plant_npv(template, np.full(life, price), np.full(life, parent_price), params)[0]
-    input_cost = intensity*parent_price
+        template = SupplyPlant(1.0, frontier, intensities=intensities, capex=capex_intensity)
+        return plant_npv(template, np.full(life, price), {p: np.full(life, parent_price) for p in intensities}, params)[0]
+    input_cost = sum(intensities.values())*parent_price
     base_price = brentq(npv_at, input_cost + frontier, input_cost + 20*frontier + 1e-9)
 
     conversion = np.maximum(conversion, MIN_GENERATED_COST_FRACTION*base_price)

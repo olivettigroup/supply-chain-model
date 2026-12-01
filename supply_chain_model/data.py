@@ -27,16 +27,20 @@ NAN = np.nan
 SHEETS = {
     "stages": {
         "stage": ("", "Stage name, unique."),
-        "type": ("", "'mining' or 'processing'. A mining stage must be the root."),
-        "parent": ("", "Stage this one buys its input from; blank for the root."),
-        "intensity": (NAN, "Parent material per unit of this stage's output (processing stages)."),
-        "intensity_unit": ("", "Unit of intensity, '<parent quantity_unit>/<quantity_unit>'. Optional; checked when given."),
+        "type": ("", "'mining' or 'processing'. A mining stage must be the root (it buys from no stage)."),
         "eta": (NAN, "Supply elasticity of each plant once the price is above its cost."),
         "quantity_unit": ("", "Unit of the stage's quantities (e.g. t)."),
         "price_unit": ("", "Unit of the stage's prices (e.g. $/t)."),
-        "ref_parent_price": (NAN, "Parent price at which the stage's plant costs in `plants` are quoted (processing stages with a parent)."),
         "capex_intensity": (NAN, "Capex of new capacity per unit of annual capacity. Required for processing stages, and for mining stages unless every mine gives its own capex."),
         "base_price": (NAN, "The stage's price at which the V0 of the sectors drawing from it apply. Required when sectors draw from the stage."),
+    },
+    "stage_inputs": {
+        "stage": ("", "Processing stage that buys the input."),
+        "parent": ("", "Stage it buys the input from."),
+        "intensity": (NAN, "Parent material per unit of the stage's output."),
+        "intensity_unit": ("", "Unit of intensity, '<parent quantity_unit>/<stage quantity_unit>'. Optional; checked when given."),
+        "ref_parent_price": (NAN, "Parent price at which the stage's plant costs in `plants` are quoted. Blank: 0, so "
+                                  "the costs leave this input out."),
     },
     "plants": {
         "stage": ("", "Stage the plant belongs to."),
@@ -44,7 +48,7 @@ SHEETS = {
         "kind": ("", "'mine' (mining stages), 'plant' or 'waste' (processing stages)."),
         "pool": ("", "Mining: resource, developing, incentive, opening, operating, closed or exhausted. Processing: construction, operating, idle or closed."),
         "capacity": (NAN, "Annual capacity, in the stage's quantity unit."),
-        "cost": (NAN, "Total cost per unit; for a processing plant, at the stage's ref_parent_price."),
+        "cost": (NAN, "Total cost per unit; for a processing plant, at the stage's ref_parent_price of each parent."),
         "grade": (1.0, "Ore grade (mines)."),
         "capex": (NAN, "Total capex in currency. Blank: capex_intensity x capacity."),
         "reserves": (NAN, "Remaining reserves in quantity units (mines). Blank: default_reserve_life x capacity."),
@@ -104,7 +108,9 @@ SHEETS = {
 
 # Workbook sheet of each table, and what it holds (the first sheet, "Sheets", lists these)
 TITLES = {
-    "stages": ("Stages", "One row per stage of the chain: its type, its parent and its stage-level inputs."),
+    "stages": ("Stages", "One row per stage of the chain: its type and its stage-level inputs."),
+    "stage_inputs": ("Stage inputs", "One row per stage and parent it buys from: the parent material per unit of "
+                                     "output, and the parent price the stage's plant costs are quoted at."),
     "plants": ("Plants - <stage>", "One sheet per stage, one row per plant (mine, processing plant or waste stream) "
                                    "in any pool. Rename the sheet after the stage; empty plant sheets are ignored."),
     "stage_summaries": ("Stage summaries", "Totals and cost percentiles of a stage's pool (or, for a stage given at "
@@ -143,13 +149,15 @@ class ModelInput:
     Each table is a dict {column: numpy array} with one entry per row, with the columns in SHEETS. In a
     workbook each table is one sheet (TITLES), except plants, which are split into one sheet per stage.
     Costs in `plants` and `stage_summaries` are total costs: for a processing plant, at its stage's
-    ref_parent_price.
+    ref_parent_price of each parent.
 
     Attributes:
         stages (dict): One row per stage.
         plants (dict): One row per plant, in long format (stage and pool are columns).
         demand_sectors (dict): One row per demand sector.
         sector_intensities (dict): One row per sector and stage it draws from.
+        stage_inputs (dict): One row per stage and parent it buys from (none for the root, so a
+            one-stage chain can leave it out).
         recycling_technologies (dict): One row per technology and element it recovers.
         stage_summaries (dict): One row per (stage, pool) to fill from totals and cost percentiles, or per stage
             given at minimum detail.
@@ -159,6 +167,7 @@ class ModelInput:
     plants: dict
     demand_sectors: dict
     sector_intensities: dict
+    stage_inputs: dict = field(default_factory=lambda: _empty("stage_inputs"))
     recycling_technologies: dict = field(default_factory=lambda: _empty("recycling_technologies"))
     stage_summaries: dict = field(default_factory=lambda: _empty("stage_summaries"))
     parameters: dict = field(default_factory=lambda: _empty("parameters"))
@@ -184,6 +193,37 @@ def _missing(value):
 def _value(x, default=None):
     """x, or default when x is missing."""
     return default if _missing(x) else x
+
+
+def _parents(names, inputs):
+    """{stage: {parent: its stage_inputs row}} for every named stage, {} for a stage that buys from none.
+
+    Args:
+        names (iterable): Stage names.
+        inputs (list): Rows of the stage_inputs table. The returned dict holds these same row dicts.
+
+    Returns:
+        dict: The parents of each stage.
+    """
+    return {name: {row["parent"]: row for row in inputs if row["stage"] == name} for name in names}
+
+
+def _top_down(parents):
+    """Stage names with every stage after all its parents: from the root, each stage's children in table
+    order, a child with several parents once the last of them is placed. Stages in a loop of parents are
+    left out.
+
+    Args:
+        parents (dict): {stage: its parents} (_parents).
+
+    Returns:
+        list: The ordered stage names.
+    """
+    order = [name for name, ps in parents.items() if not ps]
+    for name in order:
+        order += [child for child, ps in parents.items()
+                  if name in ps and child not in order and all(p in order for p in ps)]
+    return order
 
 
 def _parameter_descriptions():
@@ -406,22 +446,22 @@ def _minimum_mines(name, eta, q0, growth, p0, capex_intensity, n_operating, know
     return rows
 
 
-def _minimum_processing(name, eta, intensity, q0, growth, parent_price, conversion_p50, n_operating, known, params,
+def _minimum_processing(name, eta, intensities, q0, growth, parent_prices, conversion_p50, n_operating, known, params,
                         rng, capacity_log_sd, base_price=None, capex_intensity=None):
     """New rows of every pool of a processing stage given at minimum detail, with its price and capex intensity.
 
     Operating plants get conversion costs spread around conversion_p50 (P90 processing_cost_steepness times the P25),
-    total costs at parent_price, and capacities scaled so supply at the stage's price meets its base quantity; the
+    total costs at parent_prices, and capacities scaled so supply at the stage's price meets its base quantity; the
     construction pool holds base growth x operating capacity x plant_construction_time, at the typical cost. The
     price, unless given, is the break-even price of a plant at the median conversion cost over plant_life.
 
     Args:
         name (str): The stage.
         eta (float): The stage's supply elasticity.
-        intensity (float): Parent material per unit of output (0 for a root).
+        intensities (dict): {parent: parent material per unit of output} ({} for a root).
         q0 (float): The stage's base quantity.
         growth (float): Its demand growth rate at the start.
-        parent_price (float): The parent's price, at which total costs are quoted.
+        parent_prices (dict): {parent: price}, at which total costs are quoted.
         conversion_p50 (float): Typical conversion cost.
         n_operating (int): Number of operating plants, known ones included.
         known (list): Rows of the stage's known plants.
@@ -444,11 +484,12 @@ def _minimum_processing(name, eta, intensity, q0, growth, parent_price, conversi
     frontier = float(np.median(conversion))
     if capex_intensity is None:
         capex_intensity = k["plant_capex_conversion_ratio"]*frontier
-    input_cost = intensity*parent_price
+    template = SupplyPlant(1.0, frontier, intensities=intensities, capex=capex_intensity)
+    input_cost = template.input_cost(parent_prices)
     if base_price is None:
         def npv_at(price):
-            template = SupplyPlant(1.0, frontier, intensity=intensity, capex=capex_intensity)
-            return plant_npv(template, np.full(params.plant_life, price), np.full(params.plant_life, parent_price), params)[0]
+            paths = {parent: np.full(params.plant_life, p) for parent, p in parent_prices.items()}
+            return plant_npv(template, np.full(params.plant_life, price), paths, params)[0]
         base_price = brentq(npv_at, input_cost + frontier, input_cost + 20*frontier + 1e-9)
     conversion = np.maximum(conversion, MIN_GENERATED_COST_FRACTION*base_price)
     totals = _starting_costs(conversion + input_cost, capacities, base_price)
@@ -470,17 +511,18 @@ def _minimum_processing(name, eta, intensity, q0, growth, parent_price, conversi
     return rows, float(base_price), float(capex_intensity)
 
 
-def _fill_minimum(model_input, stages, minimum, plants, params, rng, capacity_log_sd):
+def _fill_minimum(model_input, stages, parents, minimum, plants, params, rng, capacity_log_sd):
     """Plant rows of every stage given at minimum detail (see fill_from_summaries), working down the chain.
 
     Each stage's base quantity and starting growth are worked out bottom-up: its sectors' first-year draws plus its
     child stages' base quantities times their intensities, and their growth weighted by those flows. The stages'
-    worked-out capex_intensity and ref_parent_price, and base_price where sectors draw from them, are written into
-    ``stages`` in place.
+    worked-out capex_intensity, and base_price where sectors draw from them, are written into ``stages`` in place,
+    and their ref_parent_price into their ``parents`` rows.
 
     Args:
         model_input (ModelInput): The inputs (sectors and their draws).
         stages (dict): {stage name: its row of the stages table}; changed in place.
+        parents (dict): {stage name: {parent: its stage_inputs row}} (_parents); rows changed in place.
         minimum (dict): {stage name: its operating stage-summary row without a total capacity}.
         plants (list): Rows of every plant known or already drawn.
         params (ModelParams): Model parameters.
@@ -491,18 +533,16 @@ def _fill_minimum(model_input, stages, minimum, plants, params, rng, capacity_lo
         list: The new plant rows.
 
     Raises:
-        ValueError: If a minimum-detail mining stage has no base_price, or a minimum-detail processing stage's
-            parent has no price to quote its costs at.
+        ValueError: If a minimum-detail mining stage has no base_price, or a parent of a minimum-detail processing
+            stage has no price to quote its costs at.
     """
-    children = {name: [n for n, r in stages.items() if not _missing(r["parent"]) and r["parent"] == name] for name in stages}
-    order = [next(n for n, r in stages.items() if _missing(r["parent"]))]
-    for name in order:
-        order.extend(children[name])
+    children = {name: [c for c, ps in parents.items() if name in ps] for name in stages}
+    order = _top_down(parents)
     sectors = {r["sector"]: r for r in _rows(model_input.demand_sectors)}
     draws = _rows(model_input.sector_intensities)
     q0, growth = {}, {}
     for name in reversed(order):
-        flows = [(float(stages[c]["intensity"])*q0[c], growth[c]) for c in children[name]]
+        flows = [(float(parents[c][name]["intensity"])*q0[c], growth[c]) for c in children[name]]
         flows += [(float(sectors[d["sector"]]["V0"])*float(d["I0"]), float(sectors[d["sector"]]["cagr"]))
                   for d in draws if d["stage"] == name]
         q0[name] = float(sum(f for f, _ in flows))
@@ -525,17 +565,19 @@ def _fill_minimum(model_input, stages, minimum, plants, params, rng, capacity_lo
                                    params, rng, capacity_log_sd)
             row["capex_intensity"] = capex
             continue
-        parent = row["parent"]
-        parent_price = 0.0 if _missing(parent) else _value(row["ref_parent_price"], price.get(parent))
-        if parent_price is None:
-            raise ValueError(f"Stage summaries: processing stage {name!r} is given at minimum detail, so its parent "
-                             f"{parent!r} needs a base_price or a minimum-detail row of its own.")
+        quoted = {parent: _value(r["ref_parent_price"], price.get(parent)) for parent, r in parents[name].items()}
+        unpriced = [parent for parent, p in quoted.items() if p is None]
+        if unpriced:
+            raise ValueError(f"Stage summaries: processing stage {name!r} is given at minimum detail, so its parents "
+                             f"{unpriced} need a base_price or a minimum-detail row of their own.")
         new, price[name], capex = _minimum_processing(
-            name, float(row["eta"]), float(_value(row["intensity"], 0.0)), q0[name], growth[name], parent_price,
-            float(minimum[name]["conversion_p50"]), n, known, params, rng, capacity_log_sd,
+            name, float(row["eta"]), {parent: float(r["intensity"]) for parent, r in parents[name].items()}, q0[name],
+            growth[name], quoted, float(minimum[name]["conversion_p50"]), n, known, params, rng, capacity_log_sd,
             base_price=price.get(name), capex_intensity=_value(row["capex_intensity"]))
         rows += new
-        row.update(capex_intensity=capex, ref_parent_price=parent_price if not _missing(parent) else NAN)
+        row["capex_intensity"] = capex
+        for parent, r in parents[name].items():
+            r["ref_parent_price"] = quoted[parent]
         if name in drawn_from:
             row["base_price"] = price[name]
     return rows
@@ -567,10 +609,11 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
 
     Returns:
         ModelInput: The inputs with the drawn plants added to `plants`, and the stage numbers worked out for
-        minimum-detail stages in `stages`.
+        minimum-detail stages in `stages` and `stage_inputs`.
     """
     rng = np.random.default_rng(seed)
     stages = {row["stage"]: row for row in _rows(model_input.stages)}
+    inputs = _rows(model_input.stage_inputs)
     plants = _rows(model_input.plants)
     summaries = _rows(model_input.stage_summaries)
     minimum = {r["stage"]: r for r in summaries if r["pool"] == "operating" and _missing(r["total_capacity"])}
@@ -593,10 +636,12 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
         drawn += _plant_rows(name, kind, pool, caps, costs,
                              years_in_pool=_years_in_pool(n, residence.get(pool, 0), rng))
     if minimum:
-        drawn += _fill_minimum(model_input, stages, minimum, plants + drawn, params, rng, capacity_log_sd)
+        drawn += _fill_minimum(model_input, stages, _parents(stages, inputs), minimum, plants + drawn, params, rng,
+                               capacity_log_sd)
     return ModelInput(**{**{f.name: getattr(model_input, f.name) for f in fields(ModelInput)},
                          "plants": _table(plants + drawn, "plants"),
-                         "stages": _table(list(stages.values()), "stages")})
+                         "stages": _table(list(stages.values()), "stages"),
+                         "stage_inputs": _table(inputs, "stage_inputs")})
 
 
 def _cell(sheet, i, column, rows=None):
@@ -615,8 +660,9 @@ def _unit(text):
 def validate_inputs(model_input):
     """Check that ModelInput tables describe a chain that can be built.
 
-    Checks: the stages form one tree with a mining stage, if any, at the root, and every stage has a
-    positive eta; plants and stage summaries name real stages, pools and kinds, with positive costs (a stage
+    Checks: the stages and their stage inputs form one chain with a single root and no loop of parents, a
+    mining stage, if any, at the root, each parent listed once per stage with an intensity of 0 or more, and
+    every stage has a positive eta; plants and stage summaries name real stages, pools and kinds, with positive costs (a stage
     summary given at minimum detail needs only a plant count, and a typical conversion cost for processing),
     non-negative capacities (positive except for waste streams), positive mine grades, and non-negative
     capex and reserves; every sector's material_cost_share is above 0 and at most 1; every leaf has a
@@ -625,7 +671,7 @@ def validate_inputs(model_input):
     stages, recycling targets and technologies referred to exist; every mining stage has operating mines
     and a capex_intensity (unless every mine gives its own capex); every processing stage has a
     capex_intensity; parameters are ModelParams fields, with whole numbers for the integer ones; and
-    intensity units, where given, read '<parent quantity_unit>/<quantity_unit>' (stages) and
+    intensity units, where given, read '<parent quantity_unit>/<stage quantity_unit>' (stage inputs) and
     '<stage quantity_unit>/<volume_unit>' (sectors), compared after normalising whitespace.
 
     Args:
@@ -648,24 +694,30 @@ def validate_inputs(model_input):
             raise ValueError(f"{_cell('stages', i, 'type')}: {row['type']!r} is not 'mining' or 'processing'.")
         if _missing(row["eta"]) or row["eta"] <= 0:
             raise ValueError(f"{_cell('stages', i, 'eta')}: must be given and positive.")
-    roots = [name for name, row in names.items() if _missing(row["parent"])]
-    if len(roots) != 1:
-        raise ValueError(f"Stages: the chain needs exactly one root stage (blank parent); found {roots}.")
-    for i, row in enumerate(stages):
-        parent, seen = row["parent"], {row["stage"]}
-        if not _missing(parent) and parent not in names:
-            raise ValueError(f"{_cell('stages', i, 'parent')}: {parent!r} is not a stage.")
-        while not _missing(parent):
-            if parent in seen:
-                raise ValueError(f"{_cell('stages', i, 'parent')}: the parents of {row['stage']!r} form a loop.")
-            seen.add(parent)
-            parent = names[parent]["parent"]
-        if row["type"] == "mining" and not _missing(row["parent"]):
-            raise ValueError(f"{_cell('stages', i, 'parent')}: mining stage {row['stage']!r} must be the root.")
-        if not _missing(row["parent"]) and not _missing(row["intensity_unit"]):
-            expected = f"{names[row['parent']]['quantity_unit']}/{row['quantity_unit']}"
+    inputs = _rows(model_input.stage_inputs)
+    listed = set()
+    for i, row in enumerate(inputs):
+        for column in ("stage", "parent"):
+            if row[column] not in names:
+                raise ValueError(f"{_cell('stage_inputs', i, column)}: {row[column]!r} is not a stage.")
+        if (row["stage"], row["parent"]) in listed:
+            raise ValueError(f"{_cell('stage_inputs', i, 'parent')}: {row['stage']!r} already lists {row['parent']!r}.")
+        listed.add((row["stage"], row["parent"]))
+        if names[row["stage"]]["type"] == "mining":
+            raise ValueError(f"{_cell('stage_inputs', i, 'stage')}: mining stage {row['stage']!r} must be the root.")
+        if _missing(row["intensity"]) or row["intensity"] < 0:
+            raise ValueError(f"{_cell('stage_inputs', i, 'intensity')}: must be given and not negative.")
+        if not _missing(row["intensity_unit"]):
+            expected = f"{names[row['parent']]['quantity_unit']}/{names[row['stage']]['quantity_unit']}"
             if _unit(row["intensity_unit"]) != _unit(expected):
-                raise ValueError(f"{_cell('stages', i, 'intensity_unit')}: {row['intensity_unit']!r} should read {expected!r}.")
+                raise ValueError(f"{_cell('stage_inputs', i, 'intensity_unit')}: {row['intensity_unit']!r} should read {expected!r}.")
+    parents = _parents(names, inputs)
+    roots = [name for name, ps in parents.items() if not ps]
+    if len(roots) != 1:
+        raise ValueError(f"Stages: the chain needs exactly one root stage (no row in Stage inputs); found {roots}.")
+    looped = [name for name in names if name not in _top_down(parents)]
+    if looped:
+        raise ValueError(f"Stage inputs: the parents of {looped} form a loop.")
 
     for sheet, rows in (("plants", plants), ("stage_summaries", _rows(model_input.stage_summaries))):
         for i, row in enumerate(rows):
@@ -729,7 +781,7 @@ def validate_inputs(model_input):
     drawn = {d["stage"] for d in draws}
     for i, row in enumerate(stages):
         name = row["stage"]
-        if name not in drawn and not any(other["parent"] == name for other in stages):
+        if name not in drawn and not any(name in ps for ps in parents.values()):
             raise ValueError(f"{_cell('stages', i, 'stage')}: leaf stage {name!r} has no sector drawing from it.")
     for i, row in enumerate(stages):
         name = row["stage"]
@@ -780,10 +832,11 @@ def chain_from_inputs(model_input, params=None, **changes):
     """Build a SupplyChain from ModelInput tables or an input workbook, after validate_inputs.
 
     Mining stages get a SupplyCurve of their operating mines; processing stages a SupplyCurve2D of
-    their operating plants quoted at ref_parent_price (a SupplyCurve for a root). Plants in other pools
-    keep their total cost at ref_parent_price, converted to conversion cost. Each sector draws from the
-    stages in its sector_intensities rows; each stage's CompositeDemand lists its child stages and the
-    sectors drawing from it.
+    their operating plants quoted at the ref_parent_price of each parent (a SupplyCurve for a root).
+    Plants in other pools keep their total cost at those prices, converted to conversion cost. Each
+    sector draws from the stages in its sector_intensities rows; each stage's CompositeDemand lists its
+    child stages and the sectors drawing from it. A stage with several parents is built once and listed
+    by each of them.
 
     Args:
         model_input (ModelInput, str or Path): The tables, or an input workbook, read with load_inputs.
@@ -800,7 +853,8 @@ def chain_from_inputs(model_input, params=None, **changes):
     stages = {row["stage"]: row for row in _rows(model_input.stages)}
     plants = _rows(model_input.plants)
     draws = _rows(model_input.sector_intensities)
-    children = {name: [n for n, row in stages.items() if row["parent"] == name] for name in stages}
+    parents = _parents(stages, _rows(model_input.stage_inputs))
+    children = {name: [c for c, ps in parents.items() if name in ps] for name in stages}
 
     rates = {}
     for row in _rows(model_input.recycling_technologies):
@@ -819,7 +873,11 @@ def chain_from_inputs(model_input, params=None, **changes):
             technology=technologies.get(row["technology"]) if not _missing(row["technology"]) else None,
             recycling_targets=targets or None, history_growth=_value(row["history_growth"])))
 
+    built = {}
+
     def build(name):
+        if name in built:
+            return built[name]
         row = stages[name]
         drawing = [sector for sector in sectors if name in sector.I0]
         demand = CompositeDemand([build(child) for child in children[name]] + drawing,
@@ -827,8 +885,9 @@ def chain_from_inputs(model_input, params=None, **changes):
 
         pools = {}
         mining = row["type"] == "mining"
-        intensity = float(_value(row["intensity"], 0.0))
-        ref = float(_value(row["ref_parent_price"], 0.0))
+        intensities = {parent: float(r["intensity"]) for parent, r in parents[name].items()}
+        refs = {parent: float(_value(r["ref_parent_price"], 0.0)) for parent, r in parents[name].items()}
+        input_cost = sum(intensities[parent]*refs[parent] for parent in intensities)
         for p in (p for p in plants if p["stage"] == name):
             if mining:
                 plant = Mine(capacity=p["capacity"], cost=p["cost"], grade=p["grade"],
@@ -844,7 +903,7 @@ def chain_from_inputs(model_input, params=None, **changes):
                                     years_in_pool=int(p["years_in_pool"]), synthetic=bool(p["synthetic"]),
                                     name=_value(p["plant_name"]))
             else:
-                plant = SupplyPlant(p["capacity"], p["cost"] - intensity*ref, intensity=intensity,
+                plant = SupplyPlant(p["capacity"], p["cost"] - input_cost, intensities=dict(intensities),
                                     capex=_value(p["capex"]), years_in_pool=int(p["years_in_pool"]),
                                     synthetic=bool(p["synthetic"]), name=_value(p["plant_name"]))
             pools.setdefault(p["pool"], []).append(plant)
@@ -852,13 +911,16 @@ def chain_from_inputs(model_input, params=None, **changes):
         operating = pools.pop("operating", [])
         eta = float(row["eta"])
         if mining:
-            return MiningStage(SupplyCurve(operating, eta=eta), demand, name=name,
-                               capex_intensity=_value(row["capex_intensity"]), pools=pools)
-        supply = (SupplyCurve2D(operating, intensity=intensity, p_u_ref=ref, eta=eta) if not _missing(row["parent"])
-                  else SupplyCurve(operating, eta=eta))
-        return ProcessingStage(supply, demand, name=name, capex_intensity=float(row["capex_intensity"]), pools=pools)
+            built[name] = MiningStage(SupplyCurve(operating, eta=eta), demand, name=name,
+                                      capex_intensity=_value(row["capex_intensity"]), pools=pools)
+        else:
+            supply = (SupplyCurve2D(operating, intensities, refs, eta=eta) if intensities
+                      else SupplyCurve(operating, eta=eta))
+            built[name] = ProcessingStage(supply, demand, name=name, capex_intensity=float(row["capex_intensity"]),
+                                          pools=pools)
+        return built[name]
 
-    root = next(name for name, row in stages.items() if _missing(row["parent"]))
+    root = next(name for name, ps in parents.items() if not ps)
     return SupplyChain([build(root)], params=params)
 
 
@@ -901,8 +963,8 @@ def _plant_sheet_name(stage):
 
 
 def _write_tables(path, tables):
-    """Write input tables: the Sheets and Definitions sheets, Stages, one plant sheet per stage (or two
-    placeholders when there are no stages), then the other tables."""
+    """Write input tables: the Sheets and Definitions sheets, Stages, Stage inputs, one plant sheet per stage
+    (or two placeholders when there are no stages), then the other tables."""
     import pandas as pd
 
     def frame(table, columns):
@@ -913,7 +975,8 @@ def _write_tables(path, tables):
     with pd.ExcelWriter(path, engine="openpyxl") as writer:
         _overview().to_excel(writer, sheet_name="Sheets", index=False)
         _definitions().to_excel(writer, sheet_name="Definitions", index=False)
-        frame(tables["stages"], SHEETS["stages"]).to_excel(writer, sheet_name=TITLES["stages"][0], index=False)
+        for table in ("stages", "stage_inputs"):
+            frame(tables[table], SHEETS[table]).to_excel(writer, sheet_name=TITLES[table][0], index=False)
         sheets = ([(_plant_sheet_name(stage), kind, stage) for stage, kind in stage_types.items()] if stage_types else
                   [(f"{PLANTS_PREFIX}<{kind} stage>", kind, None) for kind in PLANT_SHEET_COLUMNS])
         for name, kind, stage in sheets:

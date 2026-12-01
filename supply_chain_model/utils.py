@@ -13,7 +13,7 @@ MINE_DISTRIBUTION_COST_MIN = 0.0647
 MIN_PRICE_FACTOR = 0.8
 
 # Numerical guard only: a plant's total cost can never fall below this fraction of its cost at last
-# year's upstream price, however low an upstream price the solver probes. Without it, a plant with a
+# year's upstream prices, however low the upstream prices the solver probes. Without it, a plant with a
 # negative conversion cost would get a negative total cost and the curve would return nan.
 # SupplyChain.solve_prices warns if it binds at a solved price.
 MIN_COST_FACTOR = 0.05
@@ -159,65 +159,71 @@ class SupplyCurve:
         return supply.item() if np.isscalar(p) else supply
 
 class SupplyCurve2D():
-    def __init__(self, plants, intensity, p_u_ref, eta=0.1):
-        """Supply curve with changing upstream price.
+    def __init__(self, plants, intensities, ref_parent_prices, eta=0.1):
+        """Supply curve of a stage that buys from one or more parent stages.
 
         Each plant's primitive cost is its conversion cost (non-material cost per unit of output). Its
-        total cost at upstream price p_u is conversion_cost + intensity * p_u.
+        total cost at parent prices p_k is conversion_cost + sum over parents k of intensity_k * p_k.
 
         Args:
-            plants (list): List of supply plants. Their cost is the total cost quoted at p_u_ref.
-            intensity (float): Default upstream input required per unit output, for plants that don't
-                set their own (plant.intensity is None).
-            p_u_ref (float): Upstream price the plants' costs are quoted at. Only used here, to split
-                each total cost into conversion cost and input cost.
+            plants (list): List of supply plants. Their cost is the total cost quoted at ref_parent_prices.
+            intensities (dict): {parent stage name: parent material per unit of output}. Its keys are the
+                stage's parents; plants that don't set their own intensities (plant.intensities is None)
+                get these.
+            ref_parent_prices (dict): {parent stage name: price} the plants' costs are quoted at. Only used
+                here, to split each total cost into conversion cost and input cost.
             eta (float, optional): Elasticity for the marginal price curves. Defaults to 0.1.
         """
-        self.intensity = intensity
-        # Last year's upstream price; the stage moves it with the parent's price every year
-        self.p_u = p_u_ref
+        self.intensities = dict(intensities)
+        self.parent_names = list(self.intensities)
+        # Last year's parent prices, in parent_names order; the stage moves them with its parents' prices
+        # every year
+        self.p_u = np.array([ref_parent_prices[name] for name in self.parent_names], dtype=float)
         self.eta = eta
         plants = list(plants)
         self._quote(plants)
         self.set_plants(plants)
 
     def refresh(self):
-        """Recompute the cached arrays from the current plants and upstream price.
+        """Recompute the cached arrays from the current plants and upstream prices.
 
         The plants are mutated in place every year, so every array derived from them has to be
-        rebuilt afterwards.
+        rebuilt afterwards. plant_intensities has one row per plant and one column per parent.
         """
         self.capacities = np.array([plant.usable_capacity for plant in self.plants], dtype=float)
         self.conversion_costs = np.array([plant.conversion_cost for plant in self.plants], dtype=float)
-        self.plant_intensities = np.array([plant.intensity for plant in self.plants], dtype=float)
-        self.costs = self.conversion_costs + self.plant_intensities*self.p_u
+        self.plant_intensities = np.array(
+            [[(plant.intensities or {}).get(name, 0.0) for name in self.parent_names] for plant in self.plants],
+            dtype=float).reshape(len(self.plants), len(self.parent_names))
+        self.costs = self.conversion_costs + self.plant_intensities @ self.p_u
 
     def _quote(self, plants):
-        """Split each new plant's total cost, quoted at the curve's upstream price, into conversion
-        cost and input cost. Plants without their own intensity get the curve's.
+        """Split each new plant's total cost, quoted at the curve's upstream prices, into conversion
+        cost and input cost. Plants without their own intensities get the curve's.
 
         Args:
             plants (list): Plants joining the curve for the first time.
         """
+        quoted_at = dict(zip(self.parent_names, self.p_u))
         for plant in plants:
-            if plant.intensity is None:
-                plant.intensity = self.intensity
-            plant.conversion_cost = plant.cost - plant.intensity*self.p_u
+            if plant.intensities is None:
+                plant.intensities = dict(self.intensities)
+            plant.conversion_cost = plant.cost - plant.input_cost(quoted_at)
 
     def set_plants(self, plants):
         """Replace the plant list and refresh the cached arrays. Conversion costs are kept as they are,
         so this also takes back plants that sat off the curve for a while (e.g. under construction).
 
         Args:
-            plants (list): Plants whose conversion cost and intensity are already set.
+            plants (list): Plants whose conversion cost and intensities are already set.
         """
         self.plants = np.array(list(plants), dtype=object)
         for plant in self.plants:
-            plant.upstream_price = self.p_u
+            plant.upstream_prices = dict(zip(self.parent_names, self.p_u))
         self.refresh()
 
     def add_plants(self, new_plants):
-        """Append new plants, with costs quoted at the curve's current upstream price, and refresh the
+        """Append new plants, with costs quoted at the curve's current upstream prices, and refresh the
         cached arrays.
 
         Args:
@@ -227,40 +233,37 @@ class SupplyCurve2D():
         self._quote(new_plants)
         self.set_plants(list(self.plants) + new_plants)
 
-    def set_upstream_price(self, p_u):
-        """Move the curve and its plants to a new upstream price. Conversion costs are unchanged.
+    def set_upstream_prices(self, p_u):
+        """Move the curve and its plants to new upstream prices. Conversion costs are unchanged.
 
         Args:
-            p_u (float): The new upstream price (last year's parent price).
+            p_u (array): The new upstream prices (last year's parent prices), in parent_names order.
         """
-        self.p_u = p_u
-        for plant in self.plants:
-            plant.upstream_price = p_u
-        self.refresh()
+        self.p_u = np.atleast_1d(np.asarray(p_u, dtype=float))
+        self.set_plants(self.plants)
 
     def costs_at(self, p_u=None):
-        """Per-plant total cost at a given upstream price.
+        """Per-plant total cost at given upstream prices.
 
-        Floored at MIN_COST_FACTOR of the cost at the curve's own upstream price, so the curve stays
-        defined (and positive) even when the solver probes a very low upstream price.
+        Floored at MIN_COST_FACTOR of the cost at the curve's own upstream prices, so the curve stays
+        defined (and positive) even when the solver probes very low upstream prices.
 
         Args:
-            p_u (float, optional): Upstream price. Defaults to the curve's upstream price.
+            p_u (array, optional): Upstream prices, in parent_names order (a number for one parent).
+                Defaults to the curve's upstream prices.
 
         Returns:
             array: Cost of each plant.
         """
-        if p_u is None:
-            p_u = self.p_u
-
-        return np.maximum(self.conversion_costs + self.plant_intensities*p_u, MIN_COST_FACTOR*self.costs)
+        p_u = self.p_u if p_u is None else np.atleast_1d(np.asarray(p_u, dtype=float))
+        return np.maximum(self.conversion_costs + self.plant_intensities @ p_u, MIN_COST_FACTOR*self.costs)
 
     def _plant_quantities(self, p_d, p_u=None):
         """Per-plant quantities supplied at the given price(s).
 
         Args:
             p_d (array): Prices to evaluate the curve at.
-            p_u (float, optional): Upstream price. Defaults to None.
+            p_u (array, optional): Upstream prices, in parent_names order. Defaults to None.
 
         Returns:
             array: Quantities per plant, shape (len(p_d), n_plants).
@@ -272,7 +275,7 @@ class SupplyCurve2D():
 
         Args:
             p_d (array): Prices to evaluate the curve at.
-            p_u (float, optional): Upstream price. Defaults to None.
+            p_u (array, optional): Upstream prices, in parent_names order. Defaults to None.
 
         Returns:
             array: Resulting quantities for each price.
@@ -281,19 +284,21 @@ class SupplyCurve2D():
 
         return supply.item() if np.isscalar(p_d) else supply
 
-    def upstream_demand(self, p_d, p_u=None):
-        """Quantity of upstream input consumed to produce this stage's output at the given price(s).
+    def upstream_demand(self, parent, p_d, p_u=None):
+        """Quantity of one parent's material consumed to produce this stage's output at the given price(s).
 
-        Plants with intensity=0 (e.g. a WasteStream that doesn't consume the upstream input) contribute nothing.
+        Plants that don't use that parent's material (e.g. a WasteStream) contribute nothing.
 
         Args:
+            parent (str): Name of the parent stage.
             p_d (array): Prices to evaluate the curve at.
-            p_u (float, optional): Upstream price. Defaults to None.
+            p_u (array, optional): Upstream prices, in parent_names order. Defaults to None.
 
         Returns:
             array: Resulting upstream quantities for each price.
         """
-        demand = (self._plant_quantities(p_d, p_u) * self.plant_intensities).sum(axis=-1)
+        k = self.parent_names.index(parent)
+        demand = (self._plant_quantities(p_d, p_u)*self.plant_intensities[:, k]).sum(axis=-1)
 
         return demand.item() if np.isscalar(p_d) else demand
     
@@ -592,39 +597,62 @@ def cheapest_covering(plants, gap, cost):
     return [plant for plant, before in zip(ordered, committed) if before < gap]
 
 def build_chain(start_node):
-    """Given any stage in the graph, list every stage with its parent's index, parents before children.
+    """Given any stage in the graph, list every stage connected to it, each after all its parents, with the
+    indices of its parents.
+
+    Stages are visited depth first from the root, children in the order their parent's demand lists them;
+    a stage with several parents is placed once the last of them is.
 
     Args:
         start_node (SupplyChainStage): Any stage in the supply chain graph.
 
     Returns:
-        tuple: (stages, parent index of each stage, -1 for the root).
+        tuple: (stages, parents), where parents[i] lists the indices of stage i's parents in the order of
+            its supply curve's parent_names (empty for a stage with no parent).
+
+    Raises:
+        ValueError: If the parents form a loop, or a stage's supply curve doesn't buy from exactly the
+            stages whose demand lists it.
     """
+    connected, stack = [], [start_node]
+    while stack:
+        node = stack.pop()
+        if node not in connected:
+            connected.append(node)
+            stack += node.parents + node.demand.stages
 
-    root_node = start_node
-    while root_node.parent is not None:
-        root_node = root_node.parent
+    nodes = []
 
-    nodes, parent = [], []
-
-    def visit(node, parent_idx):
-        idx = len(nodes)
+    def visit(node):
+        if node in nodes or any(p not in nodes for p in node.parents):
+            return
         nodes.append(node)
-        parent.append(parent_idx)
         for child in node.demand.stages:
-            visit(child, idx)
+            visit(child)
 
-    visit(root_node, -1)
+    for node in connected:
+        if not node.parents:
+            visit(node)
+    if len(nodes) < len(connected):
+        raise ValueError(f"The parents of stages {[n.name for n in connected if n not in nodes]} form a loop.")
 
-    return nodes, parent
+    index = {node.name: i for i, node in enumerate(nodes)}
+    parents = []
+    for node in nodes:
+        listed = list(getattr(node.supply, "parent_names", []))
+        if sorted(listed) != sorted(p.name for p in node.parents):
+            raise ValueError(f"Stage {node.name!r} is a child of {[p.name for p in node.parents]}, but its supply "
+                             f"curve buys from {listed}.")
+        parents.append([index[name] for name in listed])
+    return nodes, parents
 
-def _residuals(logp, nodes, parent):
+def _residuals(logp, nodes, parents):
     """Price residuals for every stage.
 
     Args:
         logp (array): Log of prices.
         nodes (array): List of SupplyChainStages.
-        parent (array): Parent index for every stage.
+        parents (list): Parent indices of every stage (build_chain).
 
     Returns:
         array: Residuals between supply and demand for every stage at prices logp.
@@ -635,7 +663,8 @@ def _residuals(logp, nodes, parent):
     prices = {node.name: pi for node, pi in zip(nodes, p)}
 
     # Get the supply at each stage
-    S = np.array([nodes[i].supply(p[i]) if parent[i] < 0 else nodes[i].supply(p[i], p[parent[i]]) for i in range(len(nodes))])
+    S = np.array([nodes[i].supply(p[i], p[parents[i]]) if parents[i] else nodes[i].supply(p[i])
+                  for i in range(len(nodes))])
 
     # For convergence, we scale the residuals
     scale = np.array([n.supply.capacities.sum() for n in nodes])
@@ -648,12 +677,12 @@ def _residuals(logp, nodes, parent):
 
     return res
 
-def solve_chain(nodes, parent, p0=None):
+def solve_chain(nodes, parents, p0=None):
     """Solves the prices for one SupplyChain
 
     Args:
-        nodes (array): List of SupplyChainStages.
-        parent (array): Parent index for every stage.
+        nodes (array): List of SupplyChainStages, each after all its parents.
+        parents (list): Parent indices of every stage (build_chain).
         p0 (array, optional): Initial guesses. Defaults to None.
 
     Returns:
@@ -662,11 +691,11 @@ def solve_chain(nodes, parent, p0=None):
     """
 
     # A price can't sit far below the stage's cheapest plant. For a child, take the cheapest cost at
-    # the parent's own lower bound, so the bound holds however far the parent's price falls this year.
-    # nodes lists every parent before its children, so the parent's bound is always ready.
+    # its parents' own lower bounds, so the bound holds however far the parents' prices fall this year.
+    # nodes lists every parent before its children, so the parents' bounds are always ready.
     lb = np.empty(len(nodes))
     for i, n in enumerate(nodes):
-        costs = n.supply.costs if parent[i] < 0 else n.supply.costs_at(lb[parent[i]])
+        costs = n.supply.costs_at(lb[parents[i]]) if parents[i] else n.supply.costs
         lb[i] = 0.5 * costs.min()
     lb = np.log(lb)
     
@@ -678,7 +707,7 @@ def solve_chain(nodes, parent, p0=None):
     x0 = np.clip(np.log(np.asarray(p0, dtype=float)), lb, None)
     
     # Solve
-    sol = least_squares(_residuals, x0, args=(nodes, parent), method="trf", bounds=(lb, np.inf), xtol=1e-12, ftol=1e-12)
+    sol = least_squares(_residuals, x0, args=(nodes, parents), method="trf", bounds=(lb, np.inf), xtol=1e-12, ftol=1e-12)
     
     # The solver stops when its steps get small, which is not proof that the markets cleared, so the
     # residuals at the answer go back too

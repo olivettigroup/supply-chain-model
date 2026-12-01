@@ -1,4 +1,4 @@
-"""Material-agnostic supply chain model: stages linked to their parent through cost and to their
+"""Material-agnostic supply chain model: stages linked to their parents through cost and to their
 children through demand.
 
 The classes and functions needed to build and run a chain are importable from the package itself,

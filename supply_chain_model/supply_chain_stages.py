@@ -12,20 +12,22 @@ class SupplyPlant:
     # Shared counter so every plant ever built gets a different uid
     _uid_counter = itertools.count()
 
-    def __init__(self, capacity, cost, intensity=None, capex=None, years_in_pool=0, synthetic=False, uid=None,
+    def __init__(self, capacity, cost, intensities=None, capex=None, years_in_pool=0, synthetic=False, uid=None,
                  name=None):
         """Generic type for a plant that produces a material.
 
         The plant's primitive cost is its conversion cost, the non-material cost per unit of output.
-        Its total cost (the cost property) adds the upstream input at last year's upstream price. A
-        plant with no upstream input (upstream_price = 0) has total cost = conversion cost.
+        Its total cost (the cost property) adds the parent material it uses at last year's parent
+        prices. A plant that uses no parent material has total cost = conversion cost.
 
         Args:
             capacity (float): Avaialble capacity.
             cost (float): Total marginal cost. When the plant is given to a SupplyCurve2D constructor or
-                add_plants, it is taken as quoted at the curve's upstream price and split into
+                add_plants, it is taken as quoted at the curve's upstream prices and split into
                 conversion cost and input cost; otherwise it is the conversion cost.
-            intensity (float, optional): How much of the upstream material is needed for production. Defaults to None.
+            intensities (dict, optional): {parent stage name: parent material per unit of output}; {} for
+                a plant that uses none. Defaults to None: the stage's own, set when the plant joins its
+                supply curve.
             capex (float, optional): Total capex in currency. Only plants the model builds need one;
                 an existing plant's capex is sunk and never used. Defaults to None.
             years_in_pool (int, optional): Full years spent in the current pool. Defaults to 0.
@@ -38,9 +40,10 @@ class SupplyPlant:
         self.uid = next(SupplyPlant._uid_counter) if uid is None else uid
         self.name = name
         self.capacity = capacity
-        self.intensity = intensity
+        self.intensities = intensities
         self.conversion_cost = cost
-        self.upstream_price = 0.0
+        # Last year's parent prices {parent stage name: price}, set by the supply curve
+        self.upstream_prices = {}
         self.capex = capex
         self.years_in_pool = years_in_pool
         self.synthetic = synthetic
@@ -48,8 +51,20 @@ class SupplyPlant:
 
     @property
     def cost(self):
-        """Total cost per unit of output, at last year's upstream price."""
-        return self.conversion_cost + (self.intensity or 0.0)*self.upstream_price
+        """Total cost per unit of output, at last year's upstream prices."""
+        return self.conversion_cost + self.input_cost(self.upstream_prices)
+
+    def input_cost(self, parent_prices):
+        """Cost of the parent material in one unit of output: the sum over parents of intensity * price.
+
+        Args:
+            parent_prices (dict): {parent stage name: price, or an array of prices}. A parent left out
+                counts at 0.
+
+        Returns:
+            float or array: The input cost (an array when the prices are).
+        """
+        return sum(I*parent_prices.get(name, 0.0) for name, I in (self.intensities or {}).items())
 
     @property
     def usable_capacity(self):
@@ -133,8 +148,8 @@ class WasteStream(SupplyPlant):
             uid (int, optional): Stable identifier. Defaults to the next value of the shared counter.
             name (str, optional): Label from the input data, kept in the records. Defaults to None.
         """
-        # Recycled feedstock: doesn't consume the upstream input by default, so its cost is independent of the upstream price
-        super().__init__(capacity, cost, intensity=0, uid=uid, name=name)
+        # Recycled feedstock: doesn't consume the parents' material, so its cost is independent of their prices
+        super().__init__(capacity, cost, intensities={}, uid=uid, name=name)
         self.capacity_ratio = capacity_ratio
         self.source = source
         self.mode = mode
@@ -170,7 +185,7 @@ class RecycledSupply(SupplyPlant):
             uid (int, optional): Stable identifier. Defaults to the next value of the shared counter.
             name (str, optional): Label kept in the records. Defaults to None.
         """
-        super().__init__(stock, cost, intensity=0, uid=uid, name=name)
+        super().__init__(stock, cost, intensities={}, uid=uid, name=name)
         self.stock = stock
 
     def step(self, ctx):
@@ -275,9 +290,9 @@ class PoolContext:
         self.ctx = ctx
         self.params = stage.params
         self.year = ctx.year
-        # Last year's values for this stage, and its parent's decision price (0 for a stage with no parent)
+        # Last year's values for this stage, and its parents' decision prices {parent name: price}
         self.decision_price = ctx.decision_price_of(stage.name)
-        self.parent_decision_price = 0.0 if stage.parent is None else ctx.decision_price_of(stage.parent.name)
+        self.parent_decision_prices = {parent.name: ctx.decision_price_of(parent.name) for parent in stage.parents}
 
     def capacity_of(self, pool_name):
         """Total nameplate capacity sitting in one pool."""
@@ -309,7 +324,7 @@ def flat_decision_price(ctx, stage_name, n_years):
 
     Args:
         ctx (PoolContext): Context of the stage making the decision.
-        stage_name (str): Stage whose price path is wanted (the stage itself, or its parent).
+        stage_name (str): Stage whose price path is wanted (the stage itself, or one of its parents).
         n_years (int): Length of the path.
 
     Returns:
@@ -390,15 +405,15 @@ def plant_npv(plant, prices, parent_prices, params):
     - Capex: -capex / plant_construction_time in each of k = 0 ... plant_construction_time - 1 (all of
       it at k = 0 if plant_construction_time is 0).
     - Production: k = plant_construction_time ... plant_construction_time + plant_life - 1, at full
-      capacity, with cash flow (p_k - c_k - intensity * p_parent_k) * capacity. The plant learns from
-      construction on: c_k = conversion_cost * (1 - plant_learning_rate)**k.
+      capacity, with cash flow (p_k - c_k - sum over parents of intensity * p_parent_k) * capacity. The
+      plant learns from construction on: c_k = conversion_cost * (1 - plant_learning_rate)**k.
     - Each year is discounted by (1 + discount_rate)**k.
 
     Args:
-        plant (SupplyPlant): The candidate plant, with capacity, conversion_cost, intensity and capex set.
+        plant (SupplyPlant): The candidate plant, with capacity, conversion_cost, intensities and capex set.
         prices (array): Expected price of the stage in each of the plant_life production years.
-        parent_prices (array): Expected price of the parent stage in those years (zeros for a stage
-            with no parent).
+        parent_prices (dict): {parent stage name: expected price in those years} ({} for a stage with
+            no parent).
         params (ModelParams): Model parameters.
 
     Returns:
@@ -414,7 +429,7 @@ def plant_npv(plant, prices, parent_prices, params):
     cost = plant.conversion_cost*(1 - params.plant_learning_rate)**k[build:]
 
     cash = -capex
-    cash[build:] += (prices - cost - (plant.intensity or 0.0)*parent_prices)*plant.capacity
+    cash[build:] += (prices - cost - plant.input_cost(parent_prices))*plant.capacity
     return present_value(cash, params.discount_rate), present_value(capex, params.discount_rate)
 
 
@@ -480,8 +495,9 @@ def positive_npv(plants, ctx):
 
 def switch_off_gap(plant, ctx):
     """How far last year's decision price sits above the price below which a processing plant supplies
-    nothing: P - MIN_PRICE_FACTOR * (conversion_cost + intensity * P_parent), at decision prices."""
-    cost = plant.conversion_cost + (plant.intensity or 0.0)*ctx.parent_decision_price
+    nothing: P - MIN_PRICE_FACTOR * (conversion_cost + sum over parents of intensity * P_parent), at
+    decision prices."""
+    cost = plant.conversion_cost + plant.input_cost(ctx.parent_decision_prices)
     return ctx.decision_price - MIN_PRICE_FACTOR*cost
 
 
@@ -547,9 +563,10 @@ class SupplyChainStage():
         self.supply = supply
         self.demand = demand
         self.name = name
-        self.parent = None
+        # Filled in by each parent stage as it is built around this one
+        self.parents = []
         for child in demand.stages:
-            child.parent = self
+            child.parents.append(self)
         if demand.sectors and demand.base_price is None:
             raise ValueError(f"Stage {name!r} has sectors drawing from it but its CompositeDemand has no base_price.")
         for sector in demand.sectors:
@@ -591,22 +608,34 @@ class SupplyChainStage():
         """
         self.supply.set_plants(plants)
 
+    def parent_prices(self, prices):
+        """This stage's parent prices in its supply curve's order (parent_names), as its curve takes them.
+
+        Args:
+            prices (dict): {stage name: price}. A parent left out stays at last year's price (the curve's
+                upstream price).
+
+        Returns:
+            array: One price per parent.
+        """
+        return np.array([prices.get(name, p_u) for name, p_u in zip(self.supply.parent_names, self.supply.p_u)])
+
     def demand_on(self, stage_name, prices):
-        """Quantity this stage draws from its parent at stage prices {stage name: price}.
+        """Quantity this stage draws from one of its parents at stage prices {stage name: price}.
 
         Args:
             stage_name (str): The parent stage's name.
-            prices (dict): {stage name: price}, including this stage and its parent.
+            prices (dict): {stage name: price}, including this stage and its parents.
 
         Returns:
             float: Upstream quantity.
         """
-        return self.supply.upstream_demand(prices[self.name], prices[stage_name])
+        return self.supply.upstream_demand(stage_name, prices[self.name], self.parent_prices(prices))
 
     def demand_at(self, p):
         """Quantity demanded from this stage at price(s) p, with everything else held: each child stage
-        at its own equilibrium given p, and every other stage a sector draws from at the price the
-        sector is anchored at.
+        at its own equilibrium given p (its other parents at last year's prices), and every other stage
+        a sector draws from at the price the sector is anchored at.
 
         Args:
             p (float or array): Price(s) of this stage.
@@ -621,22 +650,25 @@ class SupplyChainStage():
                 if isinstance(d, Sector):
                     prices = {**d.prices, self.name: pi}
                 else:
-                    prices = {self.name: pi, d.name: d.get_equilibrium_price(pi)}
+                    prices = {self.name: pi, d.name: d.get_equilibrium_price({self.name: pi})}
                 quantity[i] += d.demand_on(self.name, prices)
 
         return quantity.item() if np.isscalar(p) else quantity
 
-    def get_equilibrium_price(self, p_u=None):
-        """Find the equilibrium price (intersection of supply and demand) for this stage. At an upstream price p_u if need be.
+    def get_equilibrium_price(self, parent_prices=None):
+        """Find the equilibrium price (intersection of supply and demand) for this stage, at given parent
+        prices if need be.
 
         Args:
-            p_u (float, optional): Upstream price. Defaults to None.
+            parent_prices (dict, optional): {parent stage name: price}. Parents left out stay at last
+                year's price. Defaults to None (all of them).
 
         Returns:
             float: Equilibrium price.
         """
 
         if isinstance(self.supply, SupplyCurve2D):
+            p_u = self.parent_prices(parent_prices or {})
             costs = self.supply.costs_at(p_u)
             s = lambda p: self.supply(p, p_u=p_u)
         else:
@@ -645,15 +677,17 @@ class SupplyChainStage():
         bracket = (max(costs.min() * 0.1, 1e-12), costs.max() * 10.0)
         return find_intersection(s, self.demand_at, bracket=bracket)
 
-    def plot_sd(self, ax, p_u=None):
+    def plot_sd(self, ax, parent_prices=None):
         """Helpful function to plot the supply and demand curves for the stage.
 
         Args:
             ax (pyplot ax): Axes for the figure
-            p_u (float, optional): Upstream price. Defaults to None.
+            parent_prices (dict, optional): {parent stage name: price}. Parents left out stay at last
+                year's price. Defaults to None (all of them).
         """
 
         if isinstance(self.supply, SupplyCurve2D):
+            p_u = self.parent_prices(parent_prices or {})
             y = np.linspace(1e-20, 1.5*self.supply.costs_at(p_u).max(), 200)
             ax.plot(self.supply(y, p_u=p_u), y, lw=2, zorder=3, label="Supply")
         else:
@@ -889,7 +923,7 @@ class ProcessingStage(SupplyChainStage):
         self.frontier_cost = float(np.percentile(regular, params.expansion_cost_percentile)) if regular else None
 
     def add_plants(self, new_plants):
-        """Add plants straight into production, with costs quoted at the stage's current upstream price.
+        """Add plants straight into production, with costs quoted at the stage's current upstream prices.
 
         Args:
             new_plants (list): Plants to add to the operating pool.
@@ -925,7 +959,7 @@ class ProcessingStage(SupplyChainStage):
         8. Expansion with template plants at the frontier (_expand), measured on last year's pools.
         9. Waste-stream capacities from their source flows (WasteStream.step) and the recycled-supply
            stock (RecycledSupply.step).
-        10. The supply curve is rebuilt from the operating pool, at last year's parent price.
+        10. The supply curve is rebuilt from the operating pool, at last year's parent prices.
 
         A plant that goes idle in year t and never recovers closes in year t + max_idle_years, after
         exactly max_idle_years years without production. A plant that moves in a step can't move
@@ -959,8 +993,8 @@ class ProcessingStage(SupplyChainStage):
                 plant.step(ctx)
 
         self.set_plants(self.pools["operating"])
-        if isinstance(self.supply, SupplyCurve2D) and self.parent is not None:
-            self.supply.set_upstream_price(ctx.price_of(self.parent.name))
+        if isinstance(self.supply, SupplyCurve2D):
+            self.supply.set_upstream_prices(self.parent_prices({p.name: ctx.price_of(p.name) for p in self.parents}))
 
     def _learn(self):
         """Learning: conversion cost falls by plant_learning_rate for every plant in construction or
@@ -980,7 +1014,7 @@ class ProcessingStage(SupplyChainStage):
         frontier has a positive NPV.
 
         The template plant has the frontier conversion cost, the median capacity of last year's regular
-        (non-waste) operating plants, the stage's intensity and capex = capex_intensity * capacity. If
+        (non-waste) operating plants, the stage's intensities and capex = capex_intensity * capacity. If
         its NPV (plant_npv) is positive:
             PI          = NPV / PV(capex)        (profitability index)
             build_share = min(max_expansion_share, expansion_speed * PI)
@@ -999,12 +1033,11 @@ class ProcessingStage(SupplyChainStage):
             return
 
         capacity = float(np.median(last_regular))
-        intensity = getattr(self.supply, "intensity", None) or 0.0
-        template = SupplyPlant(capacity, self.frontier_cost, intensity=intensity,
+        intensities = getattr(self.supply, "intensities", {})
+        template = SupplyPlant(capacity, self.frontier_cost, intensities=dict(intensities),
                                capex=self.capex_intensity*capacity, synthetic=True)
         prices = self.price_path_fn(ctx, self.name, params.plant_life)
-        parent_prices = (np.zeros(params.plant_life) if self.parent is None
-                         else self.price_path_fn(ctx, self.parent.name, params.plant_life))
+        parent_prices = {name: self.price_path_fn(ctx, name, params.plant_life) for name in intensities}
         npv, pv_capex = plant_npv(template, prices, parent_prices, params)
         if npv <= 0:
             return
@@ -1012,7 +1045,7 @@ class ProcessingStage(SupplyChainStage):
         build_share = min(params.max_expansion_share, params.expansion_speed*npv/pv_capex)
         n_plants = int(np.floor(build_share*last_operating/capacity + 0.5))
         for _ in range(n_plants):
-            plant = SupplyPlant(capacity, self.frontier_cost, intensity=intensity,
+            plant = SupplyPlant(capacity, self.frontier_cost, intensities=dict(intensities),
                                 capex=self.capex_intensity*capacity, synthetic=True)
             plant.pool_history.append((ctx.year, "construction"))
             self.pools["construction"].append(plant)

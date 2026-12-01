@@ -116,7 +116,7 @@ class SupplyChain:
         own_stages = copy.deepcopy(list(input_stages))
 
         self.params = params if params is not None else ModelParams()
-        self.stages, self.parent = build_chain(own_stages[0])
+        self.stages, self.parents = build_chain(own_stages[0])
         for stage in self.stages:
             stage.set_params(self.params)
         # The records and every year's context key plants by uid
@@ -303,7 +303,7 @@ class SupplyChain:
         p0 = [s.p_eq for s in self.stages]
         p0 = p0 if all(p is not None for p in p0) else None
 
-        res, imbalance = solve_chain(self.stages, self.parent, p0=p0)
+        res, imbalance = solve_chain(self.stages, self.parents, p0=p0)
         for node, pi in res.items():
             node.p_eq = pi
 
@@ -315,9 +315,10 @@ class SupplyChain:
                 warnings.warn(f"{self._current_year}: the market of stage {s.name!r} did not clear: supply - "
                               f"demand = {r:.2e} x its capacity{why}.")
 
+        prices = {s.name: s.p_eq for s in self.stages}
         for s in self.stages:
-            if isinstance(s.supply, SupplyCurve2D) and s.parent is not None:
-                unfloored = s.supply.conversion_costs + s.supply.plant_intensities*s.parent.p_eq
+            if isinstance(s.supply, SupplyCurve2D) and s.parents:
+                unfloored = s.supply.conversion_costs + s.supply.plant_intensities @ s.parent_prices(prices)
                 n_floored = int(np.sum(unfloored < MIN_COST_FACTOR*s.supply.costs))
                 if n_floored:
                     warnings.warn(f"{self._current_year}: the MIN_COST_FACTOR cost floor binds for "
@@ -445,12 +446,12 @@ class SupplyChain:
 
 
 def _plant_output(stage, prices=None):
-    """Per-plant output of a solved stage, at its own price and its parent's.
+    """Per-plant output of a solved stage, at its own price and its parents'.
 
     Args:
         stage (SupplyChainStage): A stage with p_eq set.
-        prices (dict, optional): {stage name: price}, used to look up the parent's price. Defaults to
-            reading it off the parent stage.
+        prices (dict, optional): {stage name: price}, used to look up the parents' prices. Defaults to
+            reading them off the parent stages.
 
     Returns:
         array: Quantity produced by each of the stage's plants.
@@ -458,14 +459,9 @@ def _plant_output(stage, prices=None):
     if not isinstance(stage.supply, SupplyCurve2D):
         return stage.supply._plant_quantities(stage.p_eq)
 
-    if stage.parent is None:
-        p_u = None
-    elif prices is not None:
-        p_u = prices[stage.parent.name]
-    else:
-        p_u = stage.parent.p_eq
-
-    return stage.supply._plant_quantities(stage.p_eq, p_u)
+    if prices is None:
+        prices = {parent.name: parent.p_eq for parent in stage.parents}
+    return stage.supply._plant_quantities(stage.p_eq, stage.parent_prices(prices))
 
 
 class StageContext:
