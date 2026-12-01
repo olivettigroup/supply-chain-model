@@ -880,14 +880,15 @@ class MiningStage(SupplyChainStage):
 
 
 class ProcessingStage(SupplyChainStage):
-    POOLS = ("construction", "operating", "idle", "closed")
+    POOLS = ("proposed", "construction", "operating", "idle", "closed")
 
     def __init__(self, supply, demand, name, capex_intensity, pools=None, price_path_fn=flat_decision_price):
         """Subtype of a SupplyChainStage for processing plants, which are replicable.
 
         Pools are construction -> operating <-> idle -> closed, and closed is frozen (plants never
         re-enter). New plants are built at the stage's technology frontier when a template plant's NPV
-        is positive.
+        is positive. Proposed holds known projects without an investment decision: they don't age,
+        supply, buy from the parents or learn, and nothing moves them out.
 
         Waste streams sit in operating for good: they never go idle, close or expand, but they follow
         the learning rule and count in the operating capacity that scales expansion. Recycled supply
@@ -899,13 +900,13 @@ class ProcessingStage(SupplyChainStage):
             demand (callable): Demand for that stage.
             name (str): Human-readable stage name.
             capex_intensity (float): Capex of a new plant per unit of annual capacity.
-            pools (dict, optional): Starting membership for "construction", "idle" or "closed",
-                {pool name: list of plants}.
+            pools (dict, optional): Starting membership for "proposed", "construction", "idle" or
+                "closed", {pool name: list of plants}.
             price_path_fn (callable, optional): price_path_fn(ctx, stage_name, n_years) -> expected
                 price in each production year, used in the template plant NPV. Defaults to
                 flat_decision_price.
         """
-        super().__init__(supply, demand, name, Pipeline(self.POOLS, frozen=("closed",)), pools)
+        super().__init__(supply, demand, name, Pipeline(self.POOLS, frozen=("proposed", "closed")), pools)
         self.capex_intensity = capex_intensity
         self.price_path_fn = price_path_fn
         # Conversion cost of a plant built now; set from the starting plants in set_params

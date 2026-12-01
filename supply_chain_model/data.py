@@ -16,7 +16,8 @@ from .supply_chain_stages import (
     Mine, MiningStage, ProcessingStage, SupplyPlant, WasteStream, default_grade_fn, mine_npv, plant_npv,
 )
 from .utils import (
-    CompositeDemand, RecyclingTechnology, Sector, SupplyCurve, SupplyCurve2D, generate_cost_curve, plant_quantities,
+    MIN_PRICE_FACTOR, CompositeDemand, RecyclingTechnology, Sector, SupplyCurve, SupplyCurve2D, generate_cost_curve,
+    plant_quantities,
 )
 
 NAN = np.nan
@@ -39,14 +40,15 @@ SHEETS = {
         "parent": ("", "Stage it buys the input from."),
         "intensity": (NAN, "Parent material per unit of the stage's output."),
         "intensity_unit": ("", "Unit of intensity, '<parent quantity_unit>/<stage quantity_unit>'. Optional; checked when given."),
-        "ref_parent_price": (NAN, "Parent price at which the stage's plant costs in `plants` are quoted. Blank: 0, so "
-                                  "the costs leave this input out."),
+        "ref_parent_price": (NAN, "Parent price at which the stage's plant costs in `plants` are quoted. Blank: the "
+                                  "parent's base_price (or the price the fill-in works out for it); 0 when it has none, "
+                                  "so the costs leave this input out."),
     },
     "plants": {
         "stage": ("", "Stage the plant belongs to."),
         "plant_name": ("", "Optional label."),
         "kind": ("", "'mine' (mining stages), 'plant' or 'waste' (processing stages)."),
-        "pool": ("", "Mining: resource, developing, incentive, opening, operating, closed or exhausted. Processing: construction, operating, idle or closed."),
+        "pool": ("", "Mining: resource, developing, incentive, opening, operating, closed or exhausted. Processing: proposed (known project, no investment decision yet), construction, operating, idle or closed. Waste streams only operating."),
         "capacity": (NAN, "Annual capacity, in the stage's quantity unit."),
         "cost": (NAN, "Total cost per unit; for a processing plant, at the stage's ref_parent_price of each parent."),
         "grade": (1.0, "Ore grade (mines)."),
@@ -104,6 +106,16 @@ SHEETS = {
         "value": ("", "Its value. Parameters left out keep their defaults."),
         "description": ("", "What the parameter does."),
     },
+    "fill_log": {
+        "sheet": ("", "Input table of the cell the fill-in wrote (plants, stages, stage_inputs, ...)."),
+        "stage": ("", "Stage of the row, where it has one."),
+        "item": ("", "The row within its stage: plant name, parent, pool or sector."),
+        "column": ("", "The column written."),
+        "value": (NAN, "The value written."),
+        "status": ("", "default (a fixed default for a blank cell), drawn (a seeded draw from the stage's plants), "
+                       "derived (worked out from other inputs) or excluded (a listed plant left out of the run)."),
+        "rule": ("", "The rule that wrote it."),
+    },
 }
 
 # Workbook sheet of each table, and what it holds (the first sheet, "Sheets", lists these)
@@ -121,6 +133,8 @@ TITLES = {
                                                  "where its recycled material goes."),
     "recycling_technologies": ("Recycling technologies", "Recovery rate of each recycling technology for each element."),
     "parameters": ("Parameters", "Model parameters (ModelParams); left-out parameters keep their defaults."),
+    "fill_log": ("Fill log", "Every input cell the fill-in wrote because the inputs left it blank: the value, how "
+                             "(default, drawn or derived) and by which rule. Written by load_inputs, not an input."),
 }
 PLANTS_PREFIX = "Plants - "
 
@@ -159,6 +173,7 @@ class ModelInput:
         stage_inputs (dict): One row per stage and parent it buys from (none for the root, so a
             one-stage chain can leave it out).
         recycling_technologies (dict): One row per technology and element it recovers.
+        fill_log (dict): One row per input cell the fill-in wrote (load_inputs, fill_from_summaries).
         stage_summaries (dict): One row per (stage, pool) to fill from totals and cost percentiles, or per stage
             given at minimum detail.
         parameters (dict): ModelParams values that differ from the defaults.
@@ -171,6 +186,7 @@ class ModelInput:
     recycling_technologies: dict = field(default_factory=lambda: _empty("recycling_technologies"))
     stage_summaries: dict = field(default_factory=lambda: _empty("stage_summaries"))
     parameters: dict = field(default_factory=lambda: _empty("parameters"))
+    fill_log: dict = field(default_factory=lambda: _empty("fill_log"))
 
 
 def _rows(table):
@@ -253,8 +269,148 @@ def _years_in_pool(n, residence, rng):
 
 
 def _known_capacity(known, pool):
-    """Total capacity of the known plants in one pool."""
-    return sum(row["capacity"] for row in known if row["pool"] == pool)
+    """Total capacity of the known plants in one pool that give a capacity."""
+    return sum(row["capacity"] for row in known if row["pool"] == pool and not _missing(row["capacity"]))
+
+
+def _fill(log, sheet, row, column, value, status, rule):
+    """Write a value into a cell the inputs left blank, and log it (SHEETS["fill_log"]).
+
+    Args:
+        log (list): The fill log's rows; appended to.
+        sheet (str): The row's input table.
+        row (dict): The row; changed in place.
+        column (str): The column to write.
+        value: The value.
+        status (str): "default", "drawn" or "derived".
+        rule (str): The rule that wrote it.
+    """
+    row[column] = value
+    _log(log, sheet, row, column, value, status, rule)
+
+
+def _log(log, sheet, row, column, value, status, rule):
+    """Append a fill-log entry about a row (arguments as for _fill)."""
+    item = next((row[key] for key in ("plant_name", "parent", "pool", "sector") if not _missing(row.get(key))), "")
+    log.append({"sheet": sheet, "stage": row.get("stage", ""), "item": item, "column": column, "value": value,
+                "status": status, "rule": rule})
+
+
+def _leave_out(log, plants, stages):
+    """The listed plants the run can use. Left out, and logged as excluded: a plant that gives neither a capacity
+    nor a cost unless it is operating (a named project or mine that isn't producing tells the model nothing), and a
+    closed processing plant missing either (it never comes back). Closed mines can come back, so they follow the
+    first rule.
+
+    Args:
+        log (list): The fill log; appended to.
+        plants (list): The listed plants' rows.
+        stages (dict): {stage name: its row of the stages table}.
+
+    Returns:
+        list: The rows kept.
+    """
+    kept = []
+    for plant in plants:
+        bare = _missing(plant["capacity"]) and _missing(plant["cost"])
+        partial = _missing(plant["capacity"]) or _missing(plant["cost"])
+        processing = stages.get(plant["stage"], {}).get("type") == "processing"
+        if bare and plant["pool"] != "operating":
+            _log(log, "plants", plant, "", NAN, "excluded", f"no capacity or cost, and not operating ({plant['pool']})")
+        elif partial and processing and plant["pool"] == "closed":
+            _log(log, "plants", plant, "", NAN, "excluded", "closed processing plant missing a capacity or cost")
+        else:
+            kept.append(plant)
+    return kept
+
+
+def _split(rows):
+    """Listed plants split into those that give a capacity and those that don't."""
+    return [p for p in rows if not _missing(p["capacity"])], [p for p in rows if _missing(p["capacity"])]
+
+
+def _slot_costs(slotted, costs):
+    """Put the own costs of listed plants without a capacity into the drawn plants whose places they take
+    (_take_slots), before the drawn plants are scaled. Changes costs in place."""
+    for i, plant in enumerate(slotted):
+        if not _missing(plant["cost"]):
+            costs[i] = plant["cost"]
+
+
+def _take_slots(log, slotted, capacities, costs, rule, **columns):
+    """Listed plants without a capacity take the places of the first drawn plants of their pool: the capacity, and
+    the cost and any other given column the row leaves blank, of their place.
+
+    Args:
+        log (list): The fill log; appended to.
+        slotted (list): The pool's listed plants without a capacity; changed in place.
+        capacities (array): Capacities of the plants drawn for the pool.
+        costs (array): Their costs.
+        rule (str): The rule logged for the filled cells.
+        **columns: Other columns of the drawn plants (an array with one value per plant, or a scalar).
+
+    Returns:
+        tuple: (capacities, costs, {column: values}) of the drawn plants whose places were not taken.
+    """
+    for i, plant in enumerate(slotted):
+        _fill(log, "plants", plant, "capacity", float(capacities[i]), "drawn", rule)
+        if _missing(plant["cost"]):
+            _fill(log, "plants", plant, "cost", float(costs[i]), "drawn", rule)
+        for column, values in columns.items():
+            if _missing(plant.get(column)):
+                _fill(log, "plants", plant, column, values[i] if np.ndim(values) else values, "drawn", rule)
+    k = len(slotted)
+    return capacities[k:], costs[k:], {column: values[k:] if np.ndim(values) else values for column, values in columns.items()}
+
+
+def _with_observed(log, stage, pool, costs, observed, ceiling=None):
+    """Move a pool's drawn costs towards the costs its known plants give, in log space, keeping the drawn shape.
+
+    The drawn costs count as prior_weight plants of evidence and each observed cost as one:
+        level = (k * mean log drawn + n * mean log observed) / (k + n)
+        width = sqrt((k * var log drawn + n * var log observed) / (k + n))   (n >= 2; else the drawn width)
+    and each drawn cost becomes exp(level + (log cost - mean log drawn) * width / sd log drawn). With no
+    observed costs the drawn ones are returned unchanged.
+
+    Args:
+        log (list): The fill log; one entry is added when observed costs move the spread.
+        stage (str): The stage.
+        pool (str): The pool.
+        costs (array): The pool's drawn costs.
+        observed (list): The costs the pool's known plants give, on the same basis (conversion costs for
+            processing). Values at or below 0 are left out with a warning.
+        ceiling (float, optional): The cost at which a plant only just covers its costs at the stage's price; a
+            warning is given if the observed costs' typical value is above it.
+
+    Returns:
+        array: The costs.
+    """
+    costs = np.asarray(costs, dtype=float)
+    kept = np.array([c for c in observed if c > 0], dtype=float)
+    if len(kept) < len(observed):
+        warnings.warn(f"{len(observed) - len(kept)} known cost(s) in {stage!r} {pool} are at or below 0 on this basis "
+                      "(below the input cost, for processing) and are left out of the cost spread; check their scope.")
+    n, k = len(kept), MINIMUM_FILL["prior_weight"]
+    if n == 0 or len(costs) == 0:
+        return costs
+    drawn, seen = np.log(costs), np.log(kept)
+    if ceiling is not None and np.exp(np.median(seen)) > ceiling:
+        warnings.warn(f"The known costs in {stage!r} {pool} have a typical value of {np.exp(np.median(seen)):.6g}, above "
+                      f"{ceiling:.6g}, where a plant only just covers its costs at the stage's price; check their basis.")
+    level = (k*drawn.mean() + n*seen.mean())/(k + n)
+    width = np.sqrt((k*drawn.var() + n*seen.var())/(k + n)) if n >= 2 else drawn.std()
+    stretch = width/drawn.std() if drawn.std() > 0 else 1.0
+    moved = np.exp(level + (drawn - drawn.mean())*stretch)
+    _log(log, "stage_summaries", {"stage": stage, "pool": pool}, "cost spread", float(np.median(moved)), "derived",
+         f"drawn costs moved towards {n} known cost(s), the assumed spread weighing {k} plants (median shown)")
+    return moved
+
+
+def _draw_costs(log, plants, costs, rng, rule):
+    """Listed plants that give a capacity but no cost get a cost drawn from the costs drawn for their pool."""
+    for plant in plants:
+        if _missing(plant["cost"]) and len(costs):
+            _fill(log, "plants", plant, "cost", float(rng.choice(costs)), "drawn", rule)
 
 
 def _residual(known, pool, target, stage):
@@ -314,6 +470,8 @@ MINIMUM_FILL = {
     "capex_price_ratio": 1.4,             # mining capex_intensity = this x the mining price
     "processing_cost_steepness": 1.5,     # P90 / P25 ratio of processing conversion costs
     "plant_capex_conversion_ratio": 3.0,  # processing capex_intensity = this x the median conversion cost
+    "idle_cost_margin": 0.05,             # an idle plant without a cost costs this much above its restart point
+    "prior_weight": 5,                    # the assumed cost spread counts as this many plants against observed costs
 }
 
 
@@ -336,7 +494,7 @@ def _plant_count(capacity, reference_count, reference_capacity):
     return max(1, int(round(reference_count*capacity/reference_capacity)))
 
 
-def _minimum_mines(name, eta, q0, growth, p0, capex_intensity, n_operating, known, params, rng, capacity_log_sd):
+def _minimum_mines(log, name, eta, q0, growth, p0, capex_intensity, n_operating, known, params, rng, capacity_log_sd):
     """New rows of every pool of a mining stage given at minimum detail.
 
     Operating mines get costs set by the price (P90 at p0 x (1 - p90_margin), P25 cost_curve_steepness times lower)
@@ -345,7 +503,12 @@ def _minimum_mines(name, eta, q0, growth, p0, capex_intensity, n_operating, know
     the break-even cost of a new mine; the resource pool holds resource_years of base production. Pools the known
     plants already fill get nothing more.
 
+    In each pool, the drawn costs move towards the costs the pool's known mines give (_with_observed); a known mine
+    without a capacity takes the place of a drawn mine (_take_slots), and a known mine with a capacity but no cost
+    gets a cost drawn from the pool's drawn mines (_draw_costs).
+
     Args:
+        log (list): The fill log; appended to.
         name (str): The stage.
         eta (float): The stage's supply elasticity.
         q0 (float): The stage's base quantity.
@@ -371,15 +534,19 @@ def _minimum_mines(name, eta, q0, growth, p0, capex_intensity, n_operating, know
         return rng.uniform(low_life, high_life, n)
 
     p90 = p0*(1 - k["p90_margin"])
-    n_new = max(n_operating - sum(p["pool"] == "operating" for p in known), 1)
+    given, slotted = _split([p for p in known if p["pool"] == "operating"])
+    n_new = max(n_operating - len(given), len(slotted), 1)
     capacities, costs = generate_cost_curve(n_new, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
                                             cost_quantiles=((25, p90/k["cost_curve_steepness"]), (90, p90)))
+    costs = _with_observed(log, name, "operating", costs, [p["cost"] for p in given + slotted if not _missing(p["cost"])], p0)
     costs = _starting_costs(np.maximum(costs, MIN_GENERATED_COST_FRACTION*p0), capacities, p0)
     operating_lives = lives(n_new)
     remaining_years = operating_lives*rng.uniform(0.0, 1.0, n_new)
+    _slot_costs(slotted, costs)
+    _draw_costs(log, given, costs, rng, "minimum detail: drawn from the operating mines' costs")
     known_supply = sum(float(plant_quantities(
         p0, np.array([min(p["capacity"], p["reserves"]) if not _missing(p["reserves"]) else p["capacity"]]),
-        np.array([p["cost"]]), eta).sum()) for p in known if p["pool"] == "operating")
+        np.array([p["cost"]]), eta).sum()) for p in given)
     unit_supply = float(plant_quantities(p0, capacities*np.minimum(remaining_years, 1.0), costs, eta).sum())
     scale = (q0 - known_supply)/unit_supply
     if scale < 0:
@@ -387,10 +554,13 @@ def _minimum_mines(name, eta, q0, growth, p0, capex_intensity, n_operating, know
                       "mines are added.")
         scale = 0.0
     capacities = capacities*scale
-    rows = _plant_rows(name, "mine", "operating", capacities, costs, reserves=remaining_years*capacities) if scale > 0 else []
-
     K_operating = float(np.sum(capacities)) + _known_capacity(known, "operating")
     exhaustion = float(np.sum(capacities/operating_lives)/np.sum(capacities)) if scale > 0 else 1.0/np.mean(k["reserve_life_range"])
+    rows = []
+    if scale > 0:
+        capacities, costs, extra = _take_slots(log, slotted, capacities, costs, "minimum detail: a drawn operating mine's place",
+                                               reserves=remaining_years*capacities)
+        rows = _plant_rows(name, "mine", "operating", capacities, costs, **extra)
     flow = q0*(params.grade_decline_rate + growth + exhaustion)
     K_developing = flow*params.feasibility_time
     K_incentive = params.incentive_ratio*K_operating - K_developing
@@ -404,8 +574,8 @@ def _minimum_mines(name, eta, q0, growth, p0, capex_intensity, n_operating, know
         return mine_npv(mine, np.full(params.mine_life, p0), params, default_grade_fn)
     c_star = brentq(npv_at, 1e-6*p0, p0)
 
-    def incentive_curve(capacity):
-        n = _plant_count(capacity, n_operating, K_operating)
+    def incentive_curve(capacity, n_least):
+        n = max(_plant_count(capacity, n_operating, K_operating), n_least if capacity > 0 else 0)
         if n == 0:
             return [], []
         caps, unit_costs = generate_cost_curve(n, capacity, rng=rng, capacity_log_sd=capacity_log_sd,
@@ -423,46 +593,65 @@ def _minimum_mines(name, eta, q0, growth, p0, capex_intensity, n_operating, know
             reference = np.sqrt(unit_costs[order[below - 1]]*unit_costs[order[below]])
         return caps, np.minimum(unit_costs*c_star/reference, k["incentive_cost_spread"]*c_star)
 
+    def add_pool(pool, given, slotted, caps, pool_costs, **columns):
+        pool_costs = _with_observed(log, name, pool, pool_costs,
+                                    [p["cost"] for p in given + slotted if not _missing(p["cost"])], p0)
+        _slot_costs(slotted, pool_costs)
+        _draw_costs(log, given, pool_costs, rng, f"minimum detail: drawn from the {pool} mines' costs")
+        caps, pool_costs, extra = _take_slots(log, slotted, caps, pool_costs, f"minimum detail: a drawn {pool} mine's place",
+                                              **columns)
+        return _plant_rows(name, "mine", pool, caps, pool_costs, **extra)
+
     for pool, target, residence in [("incentive", K_incentive, 0), ("developing", K_developing, params.feasibility_time)]:
-        caps, pool_costs = incentive_curve(_residual(known, pool, target, name))
-        rows += _plant_rows(name, "mine", pool, caps, pool_costs, reserves=lives(len(caps))*caps,
-                            years_in_pool=_years_in_pool(len(caps), residence, rng))
+        given, slotted = _split([p for p in known if p["pool"] == pool])
+        caps, pool_costs = incentive_curve(_residual(known, pool, target, name), len(slotted))
+        caps, pool_costs = np.asarray(caps, dtype=float), np.asarray(pool_costs, dtype=float)
+        rows += add_pool(pool, given, slotted, caps, pool_costs, reserves=lives(len(caps))*caps,
+                         years_in_pool=_years_in_pool(len(caps), residence, rng))
+    given, slotted = _split([p for p in known if p["pool"] == "opening"])
     capacity = _residual(known, "opening", flow*params.construction_time, name)
-    n = _plant_count(capacity, n_operating, K_operating)
+    n = max(_plant_count(capacity, n_operating, K_operating), len(slotted) if capacity > 0 else 0)
     if n:
         caps, _ = generate_cost_curve(n, capacity, rng=rng, capacity_log_sd=capacity_log_sd)
-        rows += _plant_rows(name, "mine", "opening", caps, c_star*rng.uniform(0.9, 1.0, n),
-                            reserves=lives(n)*caps, years_in_pool=_years_in_pool(n, params.construction_time, rng))
+        rows += add_pool("opening", given, slotted, caps, c_star*rng.uniform(0.9, 1.0, n), reserves=lives(n)*caps,
+                         years_in_pool=_years_in_pool(n, params.construction_time, rng))
+    given, slotted = _split([p for p in known if p["pool"] == "resource"])
     resource_reserves = k["resource_years"]*q0 - sum(p["reserves"] if not _missing(p["reserves"])
-                                                     else params.default_reserve_life*p["capacity"]
-                                                     for p in known if p["pool"] == "resource")
+                                                     else params.default_reserve_life*p["capacity"] for p in given)
     if resource_reserves > 0:
-        n = max(1, int(round(n_operating*resource_reserves/(q0*np.mean(k["reserve_life_range"])))))
+        n = max(1, int(round(n_operating*resource_reserves/(q0*np.mean(k["reserve_life_range"])))), len(slotted))
         caps, pool_costs = generate_cost_curve(n, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
                                                cost_bounds=(c_star, k["resource_cost_max_factor"]*c_star))
         resource_lives = lives(n)
         caps = caps*resource_reserves/np.sum(caps*resource_lives)
-        rows += _plant_rows(name, "mine", "resource", caps, pool_costs, reserves=resource_lives*caps)
+        rows += add_pool("resource", given, slotted, caps, pool_costs, reserves=resource_lives*caps)
     return rows
 
 
-def _minimum_processing(name, eta, intensities, q0, growth, parent_prices, conversion_p50, n_operating, known, params,
-                        rng, capacity_log_sd, base_price=None, capex_intensity=None):
-    """New rows of every pool of a processing stage given at minimum detail, with its price and capex intensity.
+def _minimum_processing(log, name, eta, intensities, q0, growth, parent_prices, conversion_p50, n_operating, known,
+                        params, rng, capacity_log_sd, base_price=None, capex_intensity=None):
+    """New rows of every pool of a processing stage given at minimum detail, with its price, capex intensity and
+    typical conversion cost.
 
     Operating plants get conversion costs spread around conversion_p50 (P90 processing_cost_steepness times the P25),
     total costs at parent_prices, and capacities scaled so supply at the stage's price meets its base quantity; the
     construction pool holds base growth x operating capacity x plant_construction_time, at the typical cost. The
-    price, unless given, is the break-even price of a plant at the median conversion cost over plant_life.
+    price, unless given, is the break-even price of a plant at the median conversion cost over plant_life; the
+    typical conversion cost, unless given, is the one at which a new plant breaks even at the given price (the gap
+    between the price and the input cost pays for conversion and capital). In each pool, the drawn conversion costs
+    move towards the conversion costs the pool's known plants give (_with_observed); a known plant without a
+    capacity takes the place of a drawn plant (_take_slots), and a known plant with a capacity but no cost gets a
+    cost drawn from the pool's drawn plants (_draw_costs).
 
     Args:
+        log (list): The fill log; appended to.
         name (str): The stage.
         eta (float): The stage's supply elasticity.
         intensities (dict): {parent: parent material per unit of output} ({} for a root).
         q0 (float): The stage's base quantity.
         growth (float): Its demand growth rate at the start.
         parent_prices (dict): {parent: price}, at which total costs are quoted.
-        conversion_p50 (float): Typical conversion cost.
+        conversion_p50 (float): Typical conversion cost, or None to derive it from base_price.
         n_operating (int): Number of operating plants, known ones included.
         known (list): Rows of the stage's known plants.
         params (ModelParams): Model parameters (plant life, construction time, NPV settings).
@@ -473,53 +662,90 @@ def _minimum_processing(name, eta, intensities, q0, growth, parent_prices, conve
             plant_capex_conversion_ratio x the median conversion cost.
 
     Returns:
-        tuple: (new plant rows, the stage's price, its capex intensity).
+        tuple: (new plant rows, the stage's price, its capex intensity, its typical conversion cost).
+
+    Raises:
+        ValueError: If neither conversion_p50 nor base_price is given, or the price doesn't cover the input cost.
     """
     k = MINIMUM_FILL
-    n_new = max(n_operating - sum(p["pool"] == "operating" and p.get("kind", "plant") != "waste" for p in known), 1)
+    paths = {parent: np.full(params.plant_life, p) for parent, p in parent_prices.items()}
+
+    def template_npv(conversion_cost, price):
+        capex = capex_intensity if capex_intensity is not None else k["plant_capex_conversion_ratio"]*conversion_cost
+        template = SupplyPlant(1.0, conversion_cost, intensities=intensities, capex=capex)
+        return plant_npv(template, np.full(params.plant_life, price), paths, params)[0]
+
+    input_cost = SupplyPlant(1.0, 0.0, intensities=intensities).input_cost(parent_prices)
+    if conversion_p50 is None:
+        if base_price is None:
+            raise ValueError(f"Processing stage {name!r} is given at minimum detail with neither a conversion_p50 nor a "
+                             "base_price to work it out from.")
+        if template_npv(1e-9*base_price, base_price) <= 0:
+            raise ValueError(f"Processing stage {name!r}: its base_price {base_price:.6g} doesn't cover its input cost "
+                             f"{input_cost:.6g} and capital, so no conversion cost lets a new plant break even.")
+        conversion_p50 = brentq(lambda c: template_npv(c, base_price), 1e-9*base_price, base_price)
+
+    given, slotted = _split([p for p in known if p["pool"] == "operating" and p.get("kind", "plant") != "waste"])
+    n_new = max(n_operating - len(given), len(slotted), 1)
     capacities, conversion = generate_cost_curve(n_new, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
                                                  cost_quantiles=((25, 1.0), (90, k["processing_cost_steepness"])))
     conversion = np.maximum(conversion, 1e-3)
     conversion = conversion*conversion_p50/np.median(conversion)
+    ceiling = base_price - input_cost if base_price is not None else None
+    conversion = _with_observed(log, name, "operating", conversion,
+                                [p["cost"] - input_cost for p in given + slotted if not _missing(p["cost"])], ceiling)
     frontier = float(np.median(conversion))
     if capex_intensity is None:
         capex_intensity = k["plant_capex_conversion_ratio"]*frontier
-    template = SupplyPlant(1.0, frontier, intensities=intensities, capex=capex_intensity)
-    input_cost = template.input_cost(parent_prices)
     if base_price is None:
-        def npv_at(price):
-            paths = {parent: np.full(params.plant_life, p) for parent, p in parent_prices.items()}
-            return plant_npv(template, np.full(params.plant_life, price), paths, params)[0]
-        base_price = brentq(npv_at, input_cost + frontier, input_cost + 20*frontier + 1e-9)
+        base_price = brentq(lambda price: template_npv(frontier, price), input_cost + frontier,
+                            input_cost + 20*frontier + 1e-9)
     conversion = np.maximum(conversion, MIN_GENERATED_COST_FRACTION*base_price)
     totals = _starting_costs(conversion + input_cost, capacities, base_price)
+    _slot_costs(slotted, totals)
+    _draw_costs(log, given, totals, rng, "minimum detail: drawn from the operating plants' costs")
     known_supply = sum(float(plant_quantities(base_price, np.array([p["capacity"]]), np.array([p["cost"]]), eta).sum())
-                       for p in known if p["pool"] == "operating" and p.get("kind", "plant") != "waste")
+                       for p in given)
     scale = (q0 - known_supply)/float(plant_quantities(base_price, capacities, totals, eta).sum())
     if scale < 0:
         warnings.warn(f"Known operating plants of {name!r} already supply more than its base quantity; no operating "
                       "plants are added.")
         scale = 0.0
     capacities = capacities*scale
-    rows = _plant_rows(name, "plant", "operating", capacities, totals) if scale > 0 else []
+    typical = float(np.median(capacities))
     K_operating = float(np.sum(capacities)) + _known_capacity(known, "operating")
+    rows = []
+    if scale > 0:
+        capacities, totals, _ = _take_slots(log, slotted, capacities, totals, "minimum detail: a drawn operating plant's place")
+        rows = _plant_rows(name, "plant", "operating", capacities, totals)
+    given, slotted = _split([p for p in known if p["pool"] == "construction"])
     capacity = _residual(known, "construction", growth*K_operating*params.plant_construction_time, name)
     if capacity > 0 and scale > 0:
-        n = max(1, int(round(capacity/float(np.median(capacities)))))
-        rows += _plant_rows(name, "plant", "construction", np.full(n, capacity/n), np.full(n, frontier + input_cost),
-                            years_in_pool=_years_in_pool(n, params.plant_construction_time, rng))
-    return rows, float(base_price), float(capex_intensity)
+        n = max(1, int(round(capacity/typical)), len(slotted))
+        conversion = _with_observed(log, name, "construction", np.full(n, frontier),
+                                    [p["cost"] - input_cost for p in given + slotted if not _missing(p["cost"])],
+                                    base_price - input_cost)
+        caps, costs = np.full(n, capacity/n), conversion + input_cost
+        years = _years_in_pool(n, params.plant_construction_time, rng)
+        _slot_costs(slotted, costs)
+        _draw_costs(log, given, costs, rng, "minimum detail: a new plant's cost")
+        caps, costs, extra = _take_slots(log, slotted, caps, costs, "minimum detail: a drawn construction plant's place",
+                                         years_in_pool=years)
+        rows += _plant_rows(name, "plant", "construction", caps, costs, **extra)
+    return rows, float(base_price), float(capex_intensity), float(conversion_p50)
 
 
-def _fill_minimum(model_input, stages, parents, minimum, plants, params, rng, capacity_log_sd):
+def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rng, capacity_log_sd):
     """Plant rows of every stage given at minimum detail (see fill_from_summaries), working down the chain.
 
     Each stage's base quantity and starting growth are worked out bottom-up: its sectors' first-year draws plus its
     child stages' base quantities times their intensities, and their growth weighted by those flows. The stages'
     worked-out capex_intensity, and base_price where sectors draw from them, are written into ``stages`` in place,
-    and their ref_parent_price into their ``parents`` rows.
+    their ref_parent_price into their ``parents`` rows, and a processing stage's derived conversion_p50 into its
+    ``minimum`` row; each is logged where the inputs left it blank.
 
     Args:
+        log (list): The fill log; appended to.
         model_input (ModelInput): The inputs (sectors and their draws).
         stages (dict): {stage name: its row of the stages table}; changed in place.
         parents (dict): {stage name: {parent: its stage_inputs row}} (_parents); rows changed in place.
@@ -530,12 +756,17 @@ def _fill_minimum(model_input, stages, parents, minimum, plants, params, rng, ca
         capacity_log_sd (float): Spread of plant sizes (see generate_cost_curve).
 
     Returns:
-        list: The new plant rows.
+        tuple: (the new plant rows, {stage name: price} of the stages given a base_price or worked out).
 
     Raises:
-        ValueError: If a minimum-detail mining stage has no base_price, or a parent of a minimum-detail processing
-            stage has no price to quote its costs at.
+        ValueError: If a minimum-detail stage has no plant count, a minimum-detail mining stage has no base_price, or a
+            parent of a minimum-detail processing stage has no price to quote its costs at.
     """
+    def record(sheet, row, column, value, rule):
+        if _missing(row[column]):
+            _fill(log, sheet, row, column, value, "derived", rule)
+        row[column] = value
+
     children = {name: [c for c, ps in parents.items() if name in ps] for name in stages}
     order = _top_down(parents)
     sectors = {r["sector"]: r for r in _rows(model_input.demand_sectors)}
@@ -554,33 +785,39 @@ def _fill_minimum(model_input, stages, parents, minimum, plants, params, rng, ca
     for name in order:
         if name not in minimum:
             continue
-        row, n = stages[name], int(minimum[name]["n_plants"])
+        row = stages[name]
+        if _missing(minimum[name]["n_plants"]):
+            raise ValueError(f"Stage summaries: stage {name!r} is given at minimum detail, so it needs n_plants (its "
+                             "number of operating plants, known ones included).")
+        n = int(minimum[name]["n_plants"])
         known = [p for p in plants if p["stage"] == name]
         if row["type"] == "mining":
             if name not in price:
                 raise ValueError(f"Stage summaries: mining stage {name!r} is given at minimum detail, so it needs a "
                                  "base_price (its price in the first year).")
             capex = _value(row["capex_intensity"], MINIMUM_FILL["capex_price_ratio"]*price[name])
-            rows += _minimum_mines(name, float(row["eta"]), q0[name], growth[name], price[name], capex, n, known,
+            rows += _minimum_mines(log, name, float(row["eta"]), q0[name], growth[name], price[name], capex, n, known,
                                    params, rng, capacity_log_sd)
-            row["capex_intensity"] = capex
+            record("stages", row, "capex_intensity", capex, "capex_price_ratio x the price")
             continue
         quoted = {parent: _value(r["ref_parent_price"], price.get(parent)) for parent, r in parents[name].items()}
         unpriced = [parent for parent, p in quoted.items() if p is None]
         if unpriced:
             raise ValueError(f"Stage summaries: processing stage {name!r} is given at minimum detail, so its parents "
                              f"{unpriced} need a base_price or a minimum-detail row of their own.")
-        new, price[name], capex = _minimum_processing(
-            name, float(row["eta"]), {parent: float(r["intensity"]) for parent, r in parents[name].items()}, q0[name],
-            growth[name], quoted, float(minimum[name]["conversion_p50"]), n, known, params, rng, capacity_log_sd,
-            base_price=price.get(name), capex_intensity=_value(row["capex_intensity"]))
+        new, price[name], capex, conversion = _minimum_processing(
+            log, name, float(row["eta"]), {parent: float(r["intensity"]) for parent, r in parents[name].items()},
+            q0[name], growth[name], quoted, _value(minimum[name]["conversion_p50"]), n, known, params, rng,
+            capacity_log_sd, base_price=price.get(name), capex_intensity=_value(row["capex_intensity"]))
         rows += new
-        row["capex_intensity"] = capex
+        record("stage_summaries", minimum[name], "conversion_p50", conversion,
+               "break-even of a new plant at the stage's price (the price gap)")
+        record("stages", row, "capex_intensity", capex, "plant_capex_conversion_ratio x the typical conversion cost")
         for parent, r in parents[name].items():
-            r["ref_parent_price"] = quoted[parent]
+            record("stage_inputs", r, "ref_parent_price", quoted[parent], "the parent's price")
         if name in drawn_from:
-            row["base_price"] = price[name]
-    return rows
+            record("stages", row, "base_price", price[name], "break-even of a new plant at the typical conversion cost")
+    return rows, price
 
 
 def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
@@ -598,6 +835,14 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
     meets the stage's base quantity, and pipeline pools sized by growth (_minimum_mines, _minimum_processing),
     keeping known plants and the pools other rows fill.
 
+    Known plants may leave their capacity or cost blank. Those giving neither are left out unless operating, and so
+    are closed processing plants missing either (_leave_out). In a pool that is filled (from its row or at minimum
+    detail), a known plant without a capacity takes the place of one of the drawn plants, with its capacity and, if
+    blank, its cost (_take_slots); a known plant with a capacity but no cost gets a cost drawn from the pool's drawn
+    plants (_draw_costs). Known plants still incomplete after that take their numbers from their stage's operating
+    plants (_complete_from_operating). A known plant in a timed pool whose years_in_pool was left blank gets a
+    spread-out one (_spread_years). Every cell written this way is logged in `fill_log`.
+
     Mines get default reserves (default_reserve_life) when the chain is built.
 
     Args:
@@ -608,40 +853,120 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
         capacity_log_sd (float, optional): Spread of plant sizes (see generate_cost_curve). Defaults to 0.5.
 
     Returns:
-        ModelInput: The inputs with the drawn plants added to `plants`, and the stage numbers worked out for
-        minimum-detail stages in `stages` and `stage_inputs`.
+        ModelInput: The inputs with the drawn plants added to `plants`, the known plants completed, the stage numbers
+        worked out for minimum-detail stages in `stages`, `stage_inputs` and `stage_summaries`, and the fill log.
     """
     rng = np.random.default_rng(seed)
+    log = _rows(model_input.fill_log)
     stages = {row["stage"]: row for row in _rows(model_input.stages)}
     inputs = _rows(model_input.stage_inputs)
-    plants = _rows(model_input.plants)
+    plants = _leave_out(log, _rows(model_input.plants), stages)
     summaries = _rows(model_input.stage_summaries)
     minimum = {r["stage"]: r for r in summaries if r["pool"] == "operating" and _missing(r["total_capacity"])}
     residence = {"developing": params.feasibility_time, "opening": params.construction_time,
                  "closed": params.closed_cooldown, "construction": params.plant_construction_time,
                  "idle": params.max_idle_years}
+    for row in inputs:
+        parent_price = stages.get(row["parent"], {}).get("base_price")
+        if _missing(row["ref_parent_price"]) and not _missing(parent_price):
+            _fill(log, "stage_inputs", row, "ref_parent_price", float(parent_price), "derived", "the parent's base_price")
     drawn = []
     for row in summaries:
         name, pool = row["stage"], row["pool"]
         if name in minimum and pool == "operating":
             continue
         known = [p for p in plants if p["stage"] == name and p["pool"] == pool]
+        given, slotted = _split(known)
         capacity = _residual(known, pool, float(row["total_capacity"]), name)
         if capacity <= 0:
             continue
-        n = max(int(row["n_plants"]) - len(known), 1)
+        n = max(int(row["n_plants"]) - len(given), len(slotted), 1)
         caps, raw = generate_cost_curve(n, capacity, rng=rng, capacity_log_sd=capacity_log_sd)
         costs = _costs_at_percentiles(raw, (row["cost_p10"], row["cost_p50"], row["cost_p90"]))
+        years = _years_in_pool(n, residence.get(pool, 0), rng)
+        _slot_costs(slotted, costs)
+        _draw_costs(log, given, costs, rng, f"stage summary: drawn from the {pool} pool's costs")
+        caps, costs, extra = _take_slots(log, slotted, caps, costs, f"stage summary: a drawn {pool} plant's place",
+                                         years_in_pool=years)
         kind = "mine" if stages[name]["type"] == "mining" else "plant"
-        drawn += _plant_rows(name, kind, pool, caps, costs,
-                             years_in_pool=_years_in_pool(n, residence.get(pool, 0), rng))
+        drawn += _plant_rows(name, kind, pool, caps, costs, **extra)
+    prices = {name: float(r["base_price"]) for name, r in stages.items() if not _missing(r["base_price"])}
     if minimum:
-        drawn += _fill_minimum(model_input, stages, _parents(stages, inputs), minimum, plants + drawn, params, rng,
-                               capacity_log_sd)
+        new, prices = _fill_minimum(log, model_input, stages, _parents(stages, inputs), minimum, plants + drawn, params,
+                                    rng, capacity_log_sd)
+        drawn += new
+    _complete_from_operating(log, plants, plants + drawn, stages, prices, rng)
+    _spread_years(log, plants, residence, rng)
     return ModelInput(**{**{f.name: getattr(model_input, f.name) for f in fields(ModelInput)},
                          "plants": _table(plants + drawn, "plants"),
                          "stages": _table(list(stages.values()), "stages"),
-                         "stage_inputs": _table(inputs, "stage_inputs")})
+                         "stage_inputs": _table(inputs, "stage_inputs"),
+                         "stage_summaries": _table(summaries, "stage_summaries"),
+                         "fill_log": _table(log, "fill_log")})
+
+
+def _complete_from_operating(log, known, plants, stages, prices, rng):
+    """Known plants still without a capacity or cost once the pools are filled (in pools that are never filled, such
+    as proposed, idle or closed, or in pools their known plants already fill) take them from their stage's
+    operating plants, known and drawn: a capacity drawn from theirs, and a cost drawn from theirs, except
+    - a processing project not yet producing (proposed or construction): their median cost, a typical new plant's;
+    - an idle plant: idle_cost_margin above its restart point at the stage's price, price / MIN_PRICE_FACTOR (the
+      operating plants' median cost stands in for a stage without a price), so it stays idle until the price rises.
+
+    Args:
+        log (list): The fill log; appended to.
+        known (list): The known plants' rows; changed in place.
+        plants (list): Every plant row, known and drawn.
+        stages (dict): {stage name: its row of the stages table}.
+        prices (dict): {stage name: price} of the stages that have one.
+        rng (numpy.random.Generator): The fill-in's random generator.
+
+    Raises:
+        ValueError: If an incomplete plant's stage has no complete operating plants.
+    """
+    for plant in known:
+        if not (_missing(plant["capacity"]) or _missing(plant["cost"])):
+            continue
+        operating = [p for p in plants if p["stage"] == plant["stage"] and p["pool"] == "operating"
+                     and p.get("kind", "plant") != "waste" and not _missing(p["capacity"]) and not _missing(p["cost"])]
+        if not operating:
+            raise ValueError(f"Plant {plant['plant_name']!r} of {plant['stage']!r} lacks a capacity or cost, and its stage "
+                             "has no operating plants to take them from.")
+        costs = [p["cost"] for p in operating]
+        if _missing(plant["cost"]):
+            if stages[plant["stage"]]["type"] == "processing" and plant["pool"] in ("proposed", "construction"):
+                _fill(log, "plants", plant, "cost", float(np.median(costs)), "derived",
+                      "median cost of the stage's operating plants (a typical new plant)")
+            elif plant["pool"] == "idle":
+                price = prices.get(plant["stage"], float(np.median(costs)))
+                _fill(log, "plants", plant, "cost", price/MIN_PRICE_FACTOR*(1 + MINIMUM_FILL["idle_cost_margin"]),
+                      "derived", "idle_cost_margin above the restart point at the stage's price")
+            else:
+                _fill(log, "plants", plant, "cost", float(rng.choice(costs)), "drawn",
+                      "drawn from the stage's operating plants' costs")
+        if _missing(plant["capacity"]):
+            _fill(log, "plants", plant, "capacity", float(rng.choice([p["capacity"] for p in operating])), "drawn",
+                  "drawn from the stage's operating plants' capacities")
+
+
+def _spread_years(log, known, residence, rng):
+    """Known plants in a timed pool whose years_in_pool the inputs left blank (logged as a default when read) get
+    years spread uniformly over the pool's residence time, like drawn plants, instead of 0.
+
+    Args:
+        log (list): The fill log; its default entries for these cells are rewritten.
+        known (list): The known plants' rows; changed in place.
+        residence (dict): {pool: residence time in years}.
+        rng (numpy.random.Generator): The fill-in's random generator.
+    """
+    defaults = {(e["stage"], e["item"]): e for e in log
+                if e["sheet"] == "plants" and e["column"] == "years_in_pool" and e["status"] == "default"}
+    for plant in known:
+        entry = defaults.get((plant["stage"], plant["plant_name"]))
+        if entry is not None and residence.get(plant["pool"], 0) > 1:
+            plant["years_in_pool"] = int(_years_in_pool(1, residence[plant["pool"]], rng)[0])
+            entry.update(value=plant["years_in_pool"], status="drawn",
+                         rule="spread uniformly over the pool's residence time")
 
 
 def _cell(sheet, i, column, rows=None):
@@ -746,6 +1071,8 @@ def validate_inputs(model_input):
                 allowed = ("mine",) if names[row["stage"]]["type"] == "mining" else ("plant", "waste")
                 if row["kind"] not in allowed:
                     raise ValueError(f"{_cell(sheet, i, 'kind', rows)}: {row['kind']!r} should be one of {allowed}.")
+                if row["kind"] == "waste" and row["pool"] != "operating":
+                    raise ValueError(f"{_cell(sheet, i, 'pool', rows)}: a waste stream can only be operating.")
                 if row["kind"] != "waste" and row["capacity"] == 0:
                     raise ValueError(f"{_cell(sheet, i, 'capacity', rows)}: must be positive; only waste streams "
                                      "can start empty.")
@@ -983,7 +1310,8 @@ def _write_tables(path, tables):
             rows = plants["stage"] == stage
             frame({column: plants[column][rows] for column in plants}, PLANT_SHEET_COLUMNS[kind]).to_excel(
                 writer, sheet_name=name, index=False)
-        for table in ("stage_summaries", "demand_sectors", "sector_intensities", "recycling_technologies", "parameters"):
+        for table in ("stage_summaries", "demand_sectors", "sector_intensities", "recycling_technologies", "parameters",
+                      "fill_log"):
             frame(tables[table], SHEETS[table]).to_excel(writer, sheet_name=TITLES[table][0], index=False)
 
 
@@ -1011,9 +1339,10 @@ def write_inputs(model_input, path):
     _write_tables(path, {sheet: getattr(model_input, sheet) for sheet in SHEETS})
 
 
-def _rows_from_frame(frame, title, sheet, columns):
+def _rows_from_frame(frame, title, sheet, columns, defaulted):
     """The rows of a sheet read by pandas: blank cells take the column's default, and each column takes
-    the type of its default (text, number, whole number or true/false)."""
+    the type of its default (text, number, whole number or true/false). Each blank cell given a default that
+    is not itself blank is listed in `defaulted` as (sheet, row, column), so the fill-in can log it."""
     unknown = [c for c in frame.columns if c not in columns]
     if unknown:
         raise ValueError(f"{title}: unknown column(s) {unknown}; the sheet's columns are {list(columns)}.")
@@ -1025,6 +1354,8 @@ def _rows_from_frame(frame, title, sheet, columns):
             value = record.get(column, default)
             if _missing(value):
                 value = default
+                if not _missing(default):
+                    defaulted.append((sheet, row, column))
             elif isinstance(default, bool):
                 value = value.strip().lower() in ("true", "1", "yes") if isinstance(value, str) else bool(value)
             elif isinstance(default, str):
@@ -1043,7 +1374,8 @@ def load_inputs(path, params=None, seed=None):
     (fill_from_summaries), and validate the result (validate_inputs).
 
     Missing sheets are empty, and empty plant sheets are ignored; a sheet with an unknown name or an
-    unknown column raises. Each "Plants - <stage>" sheet becomes that stage's rows of the plants table
+    unknown column raises. Blank cells take their column's default, and each one that gets a value is logged
+    in the fill log. Each "Plants - <stage>" sheet becomes that stage's rows of the plants table
     (kind "mine" on a mining stage, "plant" where a processing stage's kind is blank).
 
     Args:
@@ -1064,7 +1396,9 @@ def load_inputs(path, params=None, seed=None):
         raise ValueError(f"Unknown sheet(s) {unknown}; the input sheets are {list(by_title)} and "
                          f"'{PLANTS_PREFIX}<stage>' sheets.")
 
-    tables = {table: _table(_rows_from_frame(frames[title], title, table, SHEETS[table]) if title in frames else [], table)
+    defaulted = []
+    tables = {table: _table(_rows_from_frame(frames[title], title, table, SHEETS[table], defaulted)
+                            if title in frames else [], table)
               for title, table in by_title.items()}
     stage_types = dict(zip(tables["stages"]["stage"], tables["stages"]["type"]))
     plants = []
@@ -1075,10 +1409,14 @@ def load_inputs(path, params=None, seed=None):
         if stage not in stage_types:
             raise ValueError(f"{name}: {stage!r} is not a stage in Stages.")
         kind = stage_types[stage] if stage_types[stage] in PLANT_SHEET_COLUMNS else "processing"
-        for row in _rows_from_frame(frame.dropna(how="all"), name, "plants", PLANT_SHEET_COLUMNS[kind]):
+        for row in _rows_from_frame(frame.dropna(how="all"), name, "plants", PLANT_SHEET_COLUMNS[kind], defaulted):
             row["stage"] = stage
             row["kind"] = "mine" if kind == "mining" else (row["kind"] or "plant")
             plants.append(row)
+    log = _rows(tables["fill_log"])
+    for sheet, row, column in defaulted:
+        _fill(log, sheet, row, column, row[column], "default", "the column's default (Definitions)")
+    tables["fill_log"] = _table(log, "fill_log")
     model_input = ModelInput(plants=_table(plants, "plants"), **tables)
     params = params if params is not None else params_from_inputs(model_input)
     model_input = fill_from_summaries(model_input, params, seed=seed)
