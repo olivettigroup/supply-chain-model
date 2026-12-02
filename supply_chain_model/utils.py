@@ -101,9 +101,99 @@ def plant_quantities(p, capacities, costs, eta):
         array: Quantities per plant, shape (len(p), n_plants).
     """
     ratio = np.atleast_1d(np.asarray(p, dtype=float))[:, np.newaxis]/costs  # (m, n_plants)
+    return switch_on(ratio)*capacities*ratio**eta
+
+
+def switch_on(ratio):
+    """Share of a plant that is switched on at a given price-to-cost ratio: 0 up to MIN_PRICE_FACTOR, 1 from 1 on,
+    and the smootherstep 6t^5 - 15t^4 + 10t^3 of t = (ratio - MIN_PRICE_FACTOR) / (1 - MIN_PRICE_FACTOR) in between.
+
+    Args:
+        ratio (array): Price-to-cost ratios.
+
+    Returns:
+        array: The shares, same shape.
+    """
     t = np.clip((ratio - MIN_PRICE_FACTOR)/(1.0 - MIN_PRICE_FACTOR), 0.0, 1.0)
-    ramp = t**3*(6*t**2 - 15*t + 10)
-    return ramp*capacities*ratio**eta
+    return t**3*(6*t**2 - 15*t + 10)
+
+
+def coproduct_output_capacities(feed_capacities, yields, output_capacities):
+    """Capacity of each output of co-product plants: yield x feed capacity, or the output's own capacity where it
+    has a smaller one.
+
+    Args:
+        feed_capacities (array): Feed capacity of each plant, shape (n,).
+        yields (array): Output per tonne of feed, shape (n, m).
+        output_capacities (array): Each output's own capacity, shape (n, m); inf where it has none.
+
+    Returns:
+        array: Capacities, shape (n, m).
+    """
+    return np.minimum(np.asarray(yields, dtype=float)*np.asarray(feed_capacities, dtype=float)[:, np.newaxis],
+                      output_capacities)
+
+
+def coproduct_feed_value(prices, feed_capacities, yields, extraction_costs, output_capacities):
+    """What a tonne of feed is worth to co-product plants whose outputs can each be extracted or left in the feed.
+
+    Per plant, with outputs i:
+    - extraction share s_i = switch_on(p_i / c_i): output i is extracted in full when its price is at least its
+      extraction cost c_i, not at all below MIN_PRICE_FACTOR * c_i, partly in between; always when c_i is 0 (and
+      then its market can't clear once the output is over-supplied, so extraction costs should be positive);
+    - feed limit K = min(feed capacity, max over extracted i of K_i / y_i): feed beyond what fills every extracted
+      output's capacity K_i yields nothing more;
+    - value of a tonne of feed V = sum over i of s_i * min(y_i, K_i / K) * (p_i - c_i), at the feed limit.
+
+    Args:
+        prices (array): Price of each output, shape (m,).
+        feed_capacities (array): Feed capacity of each plant, shape (n,).
+        yields (array): Output per tonne of feed, shape (n, m).
+        extraction_costs (array): Extraction cost per tonne of each output, shape (n, m).
+        output_capacities (array): Each output's own capacity, shape (n, m); inf where it has none.
+
+    Returns:
+        tuple: (V, shape (n,); K, shape (n,); s, shape (n, m)).
+    """
+    prices = np.asarray(prices, dtype=float)
+    yields = np.asarray(yields, dtype=float)
+    extraction_costs = np.asarray(extraction_costs, dtype=float)
+    output_capacities = np.asarray(output_capacities, dtype=float)
+    priced = extraction_costs > 0
+    shares = np.where(priced, switch_on(prices/np.where(priced, extraction_costs, 1.0)), 1.0)
+    makes = (shares > 0) & (yields > 0)
+    fills = np.where(makes, output_capacities/np.where(makes, yields, 1.0), 0.0)
+    limit = np.minimum(np.asarray(feed_capacities, dtype=float), fills.max(axis=1, initial=0.0))
+    effective = np.minimum(yields, output_capacities/np.maximum(limit, 1e-300)[:, np.newaxis])
+    return (shares*effective*(prices - extraction_costs)).sum(axis=1), limit, shares
+
+
+def coproduct_quantities(prices, feed_capacities, feed_costs, yields, extraction_costs, output_capacities, eta):
+    """Outputs made and feed processed by co-product plants at given output prices: the plant decides on its feed
+    from what a tonne of it is worth (coproduct_feed_value), and extracts from it each output worth extracting.
+
+    Per plant: F = K * switch_on(V / C) * (V / C)**eta, with C the cost of a tonne of feed (common processing cost
+    plus the feed's input cost), so the plant ramps up like an ordinary plant whose price-to-cost ratio is V / C (and,
+    like every SCM plant, passes K once V > C); Q_i = s_i * min(y_i * F, K_i). The feed is bought once, and a plant
+    may run on the combined value of outputs none of which would pay for the feed alone.
+
+    Args:
+        prices (array): Price of each output, shape (m,).
+        feed_capacities (array): Feed capacity of each plant, shape (n,).
+        feed_costs (array): Cost of a tonne of feed of each plant, C, shape (n,). Positive.
+        yields (array): Output per tonne of feed, shape (n, m).
+        extraction_costs (array): Extraction cost per tonne of each output, shape (n, m).
+        output_capacities (array): Each output's own capacity, shape (n, m); inf where it has none.
+        eta (float): Elasticity of each plant's response once V passes C.
+
+    Returns:
+        tuple: (outputs, shape (n, m); feed processed, shape (n,)).
+    """
+    value, limit, shares = coproduct_feed_value(prices, feed_capacities, yields, extraction_costs, output_capacities)
+    ratio = np.maximum(value/np.asarray(feed_costs, dtype=float), 0.0)
+    feed = limit*switch_on(ratio)*ratio**eta
+    return shares*np.minimum(np.asarray(yields, dtype=float)*feed[:, np.newaxis], output_capacities), feed
+
 
 class SupplyCurve:
     def __init__(self, plants, eta=0.1):
@@ -302,6 +392,74 @@ class SupplyCurve2D():
 
         return demand.item() if np.isscalar(p_d) else demand
     
+class CoProductCurve(SupplyCurve2D):
+    def __init__(self, plants, yields, extraction_costs, intensities, ref_parent_prices, eta=0.1):
+        """Supply curve of a co-product stage: plants (CoProductPlant) process one feed, bought from the parents,
+        into several outputs, each sold on its own market, deciding on the feed from the value of all the outputs
+        (coproduct_quantities). Capacities and the cost properties of SupplyCurve2D are per tonne of feed;
+        output_capacities is per output.
+
+        Args:
+            plants (list): CoProductPlants. Their cost is the cost per tonne of feed quoted at ref_parent_prices.
+            yields (dict): {output market: output per tonne of feed}, for plants that don't set their own. Its keys
+                are the stage's outputs (markets).
+            extraction_costs (dict): {output market: extraction cost per tonne of it}, for plants that don't set
+                their own. Positive, so an over-supplied output's market can clear.
+            intensities (dict): {parent market: parent material per tonne of feed}.
+            ref_parent_prices (dict): {parent market: price} the plants' costs are quoted at.
+            eta (float, optional): Elasticity of each plant's response above its cost. Defaults to 0.1.
+        """
+        self.yields = dict(yields)
+        self.extraction = dict(extraction_costs)
+        self.outputs = list(self.yields)
+        super().__init__(plants, intensities, ref_parent_prices, eta)
+
+    def _quote(self, plants):
+        """As SupplyCurve2D._quote; plants without their own yields or extraction costs get the curve's."""
+        for plant in plants:
+            if plant.yields is None:
+                plant.yields = dict(self.yields)
+            if plant.extraction_costs is None:
+                plant.extraction_costs = dict(self.extraction)
+        super()._quote(plants)
+
+    def refresh(self):
+        """As SupplyCurve2D.refresh, plus the per-output arrays plant_yields, extraction_costs, own_capacities (inf
+        where a plant has none) and output_capacities, each with one row per plant and one column per output."""
+        super().refresh()
+        rows = [plant.output_arrays(self.outputs) for plant in self.plants]
+        n, m = len(self.plants), len(self.outputs)
+        self.plant_yields, self.extraction_costs, self.own_capacities = (
+            np.concatenate([r[j] for r in rows]) if rows else np.zeros((0, m)) for j in range(3))
+        self.output_capacities = coproduct_output_capacities(self.capacities, self.plant_yields,
+                                                             self.own_capacities).reshape(n, m)
+
+    def quantities(self, p_out, p_u=None):
+        """(outputs, shape (n, m); feed processed, shape (n,)) at output prices p_out (one per output) and upstream
+        prices p_u (coproduct_quantities)."""
+        return coproduct_quantities(p_out, self.capacities, self.costs_at(p_u), self.plant_yields, self.extraction_costs,
+                                    self.own_capacities, self.eta)
+
+    def __call__(self, p_out, p_u=None):
+        """Total supply of each output at output prices p_out (one per output), shape (m,)."""
+        return self.quantities(p_out, p_u)[0].sum(axis=0)
+
+    def upstream_demand(self, parent, p_out, p_u=None):
+        """Quantity of one parent's material bought at output prices p_out: the feed processed times the
+        parent's intensity per tonne of feed.
+
+        Args:
+            parent (str): The parent market.
+            p_out (array): Price of each output.
+            p_u (array, optional): Upstream prices, in parent_names order. Defaults to None.
+
+        Returns:
+            float: The quantity.
+        """
+        k = self.parent_names.index(parent)
+        return float((self.quantities(p_out, p_u)[1]*self.plant_intensities[:, k]).sum())
+
+
 def run_fraction(t, params):
     """How far year t is through the run: x = (t - start_year) / (end_year - start_year), not clipped
     (negative before the run, above 1 after it). end_year - start_year is taken as at least 1."""
@@ -425,6 +583,10 @@ class Sector():
     def demand_on(self, stage_name, prices):
         """Quantity the sector draws from a stage at stage prices {stage name: price}."""
         return self.I0[stage_name]*self.k*self.volume(prices)
+
+    def draws_from(self, market):
+        """True if the sector draws from the market."""
+        return market in self.I0
 
     def set_base_price(self, stage_name, base_price):
         """Record a drawn stage's base price; the first-year anchor is set once every drawn stage has one.
@@ -597,21 +759,23 @@ def cheapest_covering(plants, gap, cost):
     return [plant for plant, before in zip(ordered, committed) if before < gap]
 
 def build_chain(start_node):
-    """Given any stage in the graph, list every stage connected to it, each after all its parents, with the
-    indices of its parents.
+    """Given any stage in the graph, list every stage connected to it, each after all its parents, with the markets
+    they sell on and the indices of the markets they buy from.
 
     Stages are visited depth first from the root, children in the order their parent's demand lists them;
-    a stage with several parents is placed once the last of them is.
+    a stage with several parents is placed once the last of them is. A stage sells on one market named after it,
+    or on one market per output for a co-product stage (its `markets`).
 
     Args:
         start_node (SupplyChainStage): Any stage in the supply chain graph.
 
     Returns:
-        tuple: (stages, parents), where parents[i] lists the indices of stage i's parents in the order of
-            its supply curve's parent_names (empty for a stage with no parent).
+        tuple: (stages, parents, markets): markets lists (stage index, market name) for every market, the markets of
+            each stage together and in stage order; parents[i] lists the market indices stage i buys from, in the
+            order of its supply curve's parent_names (empty for a stage with no parent).
 
     Raises:
-        ValueError: If the parents form a loop, or a stage's supply curve doesn't buy from exactly the
+        ValueError: If the parents form a loop, or a stage's supply curve doesn't buy from markets of exactly the
             stages whose demand lists it.
     """
     connected, stack = [], [start_node]
@@ -636,80 +800,113 @@ def build_chain(start_node):
     if len(nodes) < len(connected):
         raise ValueError(f"The parents of stages {[n.name for n in connected if n not in nodes]} form a loop.")
 
-    index = {node.name: i for i, node in enumerate(nodes)}
+    markets = [(i, market) for i, node in enumerate(nodes) for market in node.markets]
+    index = {market: k for k, (_, market) in enumerate(markets)}
     parents = []
     for node in nodes:
         listed = list(getattr(node.supply, "parent_names", []))
-        if sorted(listed) != sorted(p.name for p in node.parents):
+        sold = [m for p in node.parents for m in p.markets]
+        if not set(listed) <= set(sold) or not all(any(m in listed for m in p.markets) for p in node.parents):
             raise ValueError(f"Stage {node.name!r} is a child of {[p.name for p in node.parents]}, but its supply "
                              f"curve buys from {listed}.")
         parents.append([index[name] for name in listed])
-    return nodes, parents
+    return nodes, parents, markets
 
-def _residuals(logp, nodes, parents):
-    """Price residuals for every stage.
+def _market_supply(nodes, parents, p):
+    """Supply on every market at market prices p, and the capacity each residual is scaled by.
 
     Args:
-        logp (array): Log of prices.
-        nodes (array): List of SupplyChainStages.
-        parents (list): Parent indices of every stage (build_chain).
+        nodes (list): SupplyChainStages, their markets in the order of p.
+        parents (list): Parent market indices of every stage (build_chain).
+        p (array): Price of every market.
 
     Returns:
-        array: Residuals between supply and demand for every stage at prices logp.
+        tuple: (supply, scale), each one value per market.
+    """
+    supply, scale, k = np.empty(len(p)), np.empty(len(p)), 0
+    for i, node in enumerate(nodes):
+        n = len(node.markets)
+        upstream = p[parents[i]] if parents[i] else None
+        if isinstance(node.supply, CoProductCurve):
+            supply[k:k + n] = node.supply(p[k:k + n], upstream)
+            scale[k:k + n] = np.maximum(node.supply.output_capacities.sum(axis=0), 1e-12)
+        else:
+            supply[k] = node.supply(p[k], upstream) if parents[i] else node.supply(p[k])
+            scale[k] = node.supply.capacities.sum()
+        k += n
+    return supply, scale
+
+def _residuals(logp, nodes, parents, markets):
+    """Price residuals for every market.
+
+    Args:
+        logp (array): Log of the market prices.
+        nodes (array): List of SupplyChainStages.
+        parents (list): Parent market indices of every stage (build_chain).
+        markets (list): (stage index, market name) of every market (build_chain).
+
+    Returns:
+        array: Residuals between supply and demand on every market at prices logp, scaled by capacity.
     """
 
     # Transform back into regular space
     p = np.exp(logp)
-    prices = {node.name: pi for node, pi in zip(nodes, p)}
+    prices = {market: pi for (_, market), pi in zip(markets, p)}
+    S, scale = _market_supply(nodes, parents, p)
 
-    # Get the supply at each stage
-    S = np.array([nodes[i].supply(p[i], p[parents[i]]) if parents[i] else nodes[i].supply(p[i])
-                  for i in range(len(nodes))])
-
-    # For convergence, we scale the residuals
-    scale = np.array([n.supply.capacities.sum() for n in nodes])
-
-    # Demand on each stage: what its child stages and sectors draw from it at these prices
-    res = np.empty(len(nodes))
-    for i, node in enumerate(nodes):
-        D = sum(d.demand_on(node.name, prices) for d in node.demand.downstreams)
-        res[i] = (S[i] - D) / scale[i]
+    # Demand on each market: what the child stages and sectors drawing from it take at these prices
+    res = np.empty(len(markets))
+    for k, (i, market) in enumerate(markets):
+        D = sum(d.demand_on(market, prices) for d in nodes[i].demand.downstreams if d.draws_from(market))
+        res[k] = (S[k] - D) / scale[k]
 
     return res
 
-def solve_chain(nodes, parents, p0=None):
+def solve_chain(nodes, parents, markets, p0=None):
     """Solves the prices for one SupplyChain
 
     Args:
         nodes (array): List of SupplyChainStages, each after all its parents.
-        parents (list): Parent indices of every stage (build_chain).
-        p0 (array, optional): Initial guesses. Defaults to None.
+        parents (list): Parent market indices of every stage (build_chain).
+        markets (list): (stage index, market name) of every market (build_chain).
+        p0 (array, optional): Initial guesses, one per market. Defaults to None.
 
     Returns:
-        tuple: (dict of SupplyChainStages to their equilibrium prices, array of each stage's
-            remaining imbalance (supply - demand) / capacity at those prices).
+        tuple: ({market name: equilibrium price}, array of each market's remaining imbalance (supply - demand) /
+            capacity at those prices).
     """
 
-    # A price can't sit far below the stage's cheapest plant. For a child, take the cheapest cost at
-    # its parents' own lower bounds, so the bound holds however far the parents' prices fall this year.
-    # nodes lists every parent before its children, so the parents' bounds are always ready.
-    lb = np.empty(len(nodes))
+    # A price can't sit far below the cheapest plant. For a child, take the cheapest cost at its parents' own
+    # lower bounds, so the bound holds however far the parents' prices fall this year. nodes lists every parent
+    # before its children, so the parents' bounds are always ready. An output of a co-product stage can fall to its
+    # extraction cost when the other outputs pay for the feed, so its bound is half the lowest extraction cost; its
+    # starting guess is the cost of a tonne of feed spread over all outputs, plus its extraction cost.
+    lb, guess, k = np.empty(len(markets)), np.empty(len(markets)), 0
     for i, n in enumerate(nodes):
-        costs = n.supply.costs_at(lb[parents[i]]) if parents[i] else n.supply.costs
-        lb[i] = 0.5 * costs.min()
+        upstream = lb[parents[i]] if parents[i] else None
+        if isinstance(n.supply, CoProductCurve):
+            m = len(n.markets)
+            spread = n.supply.costs[:, np.newaxis]/n.supply.plant_yields.sum(axis=1, keepdims=True)
+            guess[k:k + m] = (spread + n.supply.extraction_costs).mean(axis=0)
+            lb[k:k + m] = np.where(n.supply.extraction_costs.min(axis=0) > 0, 0.5*n.supply.extraction_costs.min(axis=0),
+                                   1e-6*guess[k:k + m])
+            k += m
+        else:
+            lb[k] = 0.5*(n.supply.costs_at(upstream) if parents[i] else n.supply.costs).min()
+            guess[k] = n.supply.costs.mean()
+            k += 1
     lb = np.log(lb)
-    
-    # Get x0 as log or create it from the means. Passing last year's prices matters once the chain
-    # has run for a while: the cost means can sit far enough from the answer that the solver starts
-    # outside the region where every stage's curve is well behaved.
-    if p0 is None:
-        p0 = np.array([n.supply.costs.mean() for n in nodes])
+
+    # Start from last year's prices when there are any. Once the chain has run for a while the cost means can sit
+    # far enough from the answer that the solver starts outside the region where every curve is well behaved.
+    p0 = guess if p0 is None else p0
     x0 = np.clip(np.log(np.asarray(p0, dtype=float)), lb, None)
-    
+
     # Solve
-    sol = least_squares(_residuals, x0, args=(nodes, parents), method="trf", bounds=(lb, np.inf), xtol=1e-12, ftol=1e-12)
-    
+    sol = least_squares(_residuals, x0, args=(nodes, parents, markets), method="trf", bounds=(lb, np.inf), xtol=1e-12,
+                        ftol=1e-12)
+
     # The solver stops when its steps get small, which is not proof that the markets cleared, so the
     # residuals at the answer go back too
     p = np.exp(sol.x)
-    return {n: pi for n, pi in zip(nodes, p)}, sol.fun
+    return {market: pi for (_, market), pi in zip(markets, p)}, sol.fun

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .utils import build_chain, solve_chain, SupplyCurve2D, MIN_COST_FACTOR, CLEARING_TOLERANCE
+from .utils import build_chain, solve_chain, CoProductCurve, SupplyCurve2D, MIN_COST_FACTOR, CLEARING_TOLERANCE
 from .supply_chain_stages import MiningStage, ProcessingStage
 
 
@@ -53,6 +53,8 @@ class ModelParams:
             stages they target. End-of-life flows are worked out either way.
         recycling_cost_percentile (float): Percentile of a target stage's regular operating plants'
             total costs in the first year that sets the cost of its recycled supply.
+        build_proposed (bool): Let known proposed processing projects compete with the generic template plant
+            for the expansion budget, each on its own NPV. Off: proposed projects are never built.
     """
     start_year: int = 2024
     end_year: int = 2050
@@ -81,6 +83,7 @@ class ModelParams:
     lifetime_sd_fraction: float = 0.25
     recycling: bool = False
     recycling_cost_percentile: float = 25
+    build_proposed: bool = False
 
     def __post_init__(self):
         # A mine or plant that passes its NPV gate in year t can produce from year t + 1 at the earliest,
@@ -116,7 +119,7 @@ class SupplyChain:
         own_stages = copy.deepcopy(list(input_stages))
 
         self.params = params if params is not None else ModelParams()
-        self.stages, self.parents = build_chain(own_stages[0])
+        self.stages, self.parents, self.markets = build_chain(own_stages[0])
         for stage in self.stages:
             stage.set_params(self.params)
         # The records and every year's context key plants by uid
@@ -132,6 +135,12 @@ class SupplyChain:
             if s.name in self.stage_idx:
                 raise ValueError(f"Duplicate stage name {s.name!r}; stage names must be unique.")
             self.stage_idx[s.name] = k
+        # Market -> index of the stage selling on it. A co-product stage's own name is not a market, and no market
+        # may share a name with another stage.
+        self.market_stage = {market: i for i, market in self.markets}
+        clashes = [m for m, i in self.market_stage.items() if self.stage_idx.get(m, i) != i]
+        if len(self.market_stage) < len(self.markets) or clashes:
+            raise ValueError(f"Market names must be unique and differ from the names of other stages: {clashes}.")
 
         # Every sector once, however many stages it draws from
         self.sectors = []
@@ -141,9 +150,9 @@ class SupplyChain:
                     self.sectors.append(sector)
         for sector in self.sectors:
             for name in sector.I0:
-                if name not in self.stage_idx or not any(sector is d for d in self.stages[self.stage_idx[name]].demand.sectors):
-                    raise ValueError(f"Sector {sector.name!r} draws from {name!r}, which is not a stage whose "
-                                     "CompositeDemand lists the sector.")
+                if name not in self.market_stage or not any(sector is d for d in self.stages[self.market_stage[name]].demand.sectors):
+                    raise ValueError(f"Sector {sector.name!r} draws from {name!r}, which is not a market of a stage "
+                                     "whose CompositeDemand lists the sector.")
         for sector in self.sectors:
             sector.set_params(self.params)
         if self.params.recycling:
@@ -182,9 +191,10 @@ class SupplyChain:
             for target in sector.recycling_targets.values():
                 if target not in self.stage_idx:
                     raise ValueError(f"Sector {sector.name!r} sends recycled material to {target!r}, which is not a stage.")
-                if not isinstance(self.stages[self.stage_idx[target]], ProcessingStage):
+                stage = self.stages[self.stage_idx[target]]
+                if not isinstance(stage, ProcessingStage) or isinstance(stage.supply, CoProductCurve):
                     raise ValueError(f"Sector {sector.name!r} sends recycled material to {target!r}; only "
-                                     "processing stages can take recycled material.")
+                                     "processing stages with one output can take recycled material.")
         for target in dict.fromkeys(t for sector in self.sectors for t in sector.recycling_targets.values()):
             self.stages[self.stage_idx[target]].add_recycled_supply(inflows.get(target, 0.0))
 
@@ -207,8 +217,13 @@ class SupplyChain:
         raise KeyError(f"No stages for year {t}; the run covers {sorted(self.stages_history)}.")
 
     def stage(self, name, t):
-        """Get a stage by name for a given year."""
-        return self.snapshot(t)[self.stage_idx[name]]
+        """Get a stage by name (or by the name of a market it sells on) for a given year."""
+        return self.snapshot(t)[self.stage_idx[name] if name in self.stage_idx else self.market_stage[name]]
+
+    def market_prices(self, which="p_eq"):
+        """{market: price} of the live stages: their equilibrium prices, or with which="decision_price" their
+        decision prices."""
+        return {m: p for s in self.stages for m, p in s.by_market(getattr(s, which)).items()}
 
     @property
     def stage_names(self):
@@ -264,11 +279,12 @@ class SupplyChain:
             pandas.DataFrame: Rows are the demand stages, columns the stages whose price moves.
         """
         import pandas as pd
-        names = [s.name for s in self.stages if s.demand.sectors]
-        prices = {s.name: s.p_eq for s in self.stages}
+        names = [m for s in self.stages for m in s.markets if any(sector.draws_from(m) for sector in s.demand.sectors)]
+        prices = self.market_prices()
 
-        def log_demand(stage_name, at):
-            return np.log(sum(sector.demand_on(stage_name, at) for sector in self.stages[self.stage_idx[stage_name]].demand.sectors))
+        def log_demand(market, at):
+            return np.log(sum(sector.demand_on(market, at) for sector in self.stages[self.market_stage[market]].demand.sectors
+                              if sector.draws_from(market)))
 
         table = {}
         for j in names:
@@ -300,22 +316,24 @@ class SupplyChain:
 
         # Warm start from last year's prices when we have them. Once the chain has run a while these
         # sit much closer to the answer than the per-stage cost means the solver would otherwise use.
-        p0 = [s.p_eq for s in self.stages]
-        p0 = p0 if all(p is not None for p in p0) else None
+        p0 = None
+        if all(s.p_eq is not None for s in self.stages):
+            last = self.market_prices()
+            p0 = [last[m] for _, m in self.markets]
 
-        res, imbalance = solve_chain(self.stages, self.parents, p0=p0)
-        for node, pi in res.items():
-            node.p_eq = pi
+        res, imbalance = solve_chain(self.stages, self.parents, self.markets, p0=p0)
+        for s in self.stages:
+            s.p_eq = s.from_markets(res)
 
-        for s, r in zip(self.stages, imbalance):
+        for (_, market), r in zip(self.markets, imbalance):
             if abs(r) > CLEARING_TOLERANCE:
                 # Supply above demand only survives the solve at the price's lower bound
                 why = (" (supply exceeds demand even at the lowest price allowed, half the cheapest cost)"
                        if r > 0 else "")
-                warnings.warn(f"{self._current_year}: the market of stage {s.name!r} did not clear: supply - "
+                warnings.warn(f"{self._current_year}: the market {market!r} did not clear: supply - "
                               f"demand = {r:.2e} x its capacity{why}.")
 
-        prices = {s.name: s.p_eq for s in self.stages}
+        prices = dict(res)
         for s in self.stages:
             if isinstance(s.supply, SupplyCurve2D) and s.parents:
                 unfloored = s.supply.conversion_costs + s.supply.plant_intensities @ s.parent_prices(prices)
@@ -333,16 +351,20 @@ class SupplyChain:
         In the first year the decision price is p_eq either way.
         """
         params = self.params
-        if params.price_smoothing == "moving_average":
-            # self.prices holds the years already recorded, all before this one
-            n_past = params.moving_average_years - 1
-            past = sorted(self.prices)[len(self.prices) - n_past:] if n_past > 0 else []
-            for s in self.stages:
-                s.decision_price = float(np.mean([self.prices[y][s.name] for y in past] + [s.p_eq]))
-            return
+        n_past = params.moving_average_years - 1
+        # self.prices holds the years already recorded, all before this one
+        past = sorted(self.prices)[len(self.prices) - n_past:] if n_past > 0 else []
         w = params.price_smoothing_weight
         for s in self.stages:
-            s.decision_price = s.p_eq if s.decision_price is None else w*s.p_eq + (1 - w)*s.decision_price
+            now = s.by_market(s.p_eq)
+            if params.price_smoothing == "moving_average":
+                smoothed = {m: float(np.mean([self.prices[y][m] for y in past] + [p])) for m, p in now.items()}
+            elif s.decision_price is None:
+                smoothed = now
+            else:
+                before = s.by_market(s.decision_price)
+                smoothed = {m: w*p + (1 - w)*before[m] for m, p in now.items()}
+            s.decision_price = s.from_markets(smoothed)
 
     def run(self, n_iterations=None, scenario=None):
         """Run the supply chain simulation from params.start_year. A chain runs once; build a new one
@@ -399,9 +421,9 @@ class SupplyChain:
         Args:
             t (int): Year being recorded.
         """
-        prices = {s.name: s.p_eq for s in self.stages}
+        prices = self.market_prices()
         self.prices[t] = dict(prices)
-        self.prices[t].update({f"{s.name} (decision)": s.decision_price for s in self.stages})
+        self.prices[t].update({f"{m} (decision)": p for m, p in self.market_prices("decision_price").items()})
 
         if t == self.params.start_year:
             for sector in self.sectors:
@@ -424,25 +446,31 @@ class SupplyChain:
                 })
 
         for stage in self.stages:
-            output = _plant_output(stage).ravel()
-            produced = {p.uid: float(q) for p, q in zip(stage.supply.plants, output)}
+            coproduct = isinstance(stage.supply, CoProductCurve)
+            produced = {m: {p.uid: float(q) for p, q in zip(stage.supply.plants, out)}
+                        for m, out in _market_output(stage).items()}
 
             for pool_name, plants in stage.all_pools().items():
                 for plant in plants:
-                    self.records.append({
-                        "year": t,
-                        "stage": stage.name,
-                        "pool": pool_name,
-                        "uid": plant.uid,
-                        "name": plant.name,
-                        "capacity": plant.capacity,
-                        "cost": plant.cost,
-                        # Only the operating pool actually produces anything
-                        "production": produced.get(plant.uid, 0.0),
-                        "grade": getattr(plant, "grade", None),
-                        "reserves": getattr(plant, "reserves", None),
-                        "years_in_pool": getattr(plant, "years_in_pool", 0),
-                    })
+                    for market in stage.markets:
+                        row = {
+                            "year": t,
+                            "stage": stage.name,
+                            "pool": pool_name,
+                            "uid": plant.uid,
+                            "name": plant.name,
+                            "capacity": plant.capacity,
+                            "cost": plant.cost,
+                            # Only the operating pool actually produces anything
+                            "production": produced[market].get(plant.uid, 0.0),
+                            "grade": getattr(plant, "grade", None),
+                            "reserves": getattr(plant, "reserves", None),
+                            "years_in_pool": getattr(plant, "years_in_pool", 0),
+                        }
+                        if coproduct:
+                            # One row per output: its market and capacity; cost stays per tonne of feed
+                            row.update(market=market, capacity=plant.output_capacity()[market])
+                        self.records.append(row)
 
 
 def _plant_output(stage, prices=None):
@@ -450,18 +478,42 @@ def _plant_output(stage, prices=None):
 
     Args:
         stage (SupplyChainStage): A stage with p_eq set.
-        prices (dict, optional): {stage name: price}, used to look up the parents' prices. Defaults to
+        prices (dict, optional): {market: price}, used to look up the parents' prices. Defaults to
             reading them off the parent stages.
 
     Returns:
-        array: Quantity produced by each of the stage's plants.
+        array: Quantity produced by each of the stage's plants; for a co-product stage, the feed each processed.
     """
+    if isinstance(stage.supply, CoProductCurve):
+        return _coproduct_output(stage, prices)[1]
     if not isinstance(stage.supply, SupplyCurve2D):
         return stage.supply._plant_quantities(stage.p_eq)
+    return stage.supply._plant_quantities(stage.p_eq, stage.parent_prices(_parent_market_prices(stage, prices)))
 
-    if prices is None:
-        prices = {parent.name: parent.p_eq for parent in stage.parents}
-    return stage.supply._plant_quantities(stage.p_eq, stage.parent_prices(prices))
+
+def _market_output(stage, prices=None):
+    """Per-plant output of a solved stage on each market it sells on (arguments as for _plant_output).
+
+    Returns:
+        dict: {market: quantity each plant made for it}.
+    """
+    if isinstance(stage.supply, CoProductCurve):
+        outputs = _coproduct_output(stage, prices)[0]
+        return {market: outputs[:, j] for j, market in enumerate(stage.markets)}
+    return {stage.name: _plant_output(stage, prices).ravel()}
+
+
+def _coproduct_output(stage, prices):
+    """(outputs, shape (plants, outputs); feed processed per plant) of a solved co-product stage."""
+    own = [stage.p_eq[market] for market in stage.markets]
+    return stage.supply.quantities(own, stage.parent_prices(_parent_market_prices(stage, prices)))
+
+
+def _parent_market_prices(stage, prices):
+    """{market: price} to read a stage's parent prices from: the given prices, or its parent stages' p_eq."""
+    if prices is not None:
+        return prices
+    return {m: p for parent in stage.parents for m, p in parent.by_market(parent.p_eq).items()}
 
 
 class StageContext:
@@ -477,8 +529,8 @@ class StageContext:
         """
         self.year = year
         self._secondary = {}
-        self._prices = {s.name: s.p_eq for s in stages}
-        self._decision_prices = {s.name: s.decision_price for s in stages}
+        self._prices = {m: p for s in stages for m, p in s.by_market(s.p_eq).items()}
+        self._decision_prices = {m: p for s in stages for m, p in s.by_market(s.decision_price).items()}
 
         # Per-plant realized output at equilibrium, and which stage each plant belongs to, keyed by uid
         self._production = {}
@@ -487,20 +539,22 @@ class StageContext:
         for s in stages:
             quantities = _plant_output(s, self._prices).ravel()
             self._production[s.name] = float(quantities.sum())
+            for market, out in _market_output(s, self._prices).items():
+                self._production[market] = float(out.sum())
             for plant, q in zip(s.supply.plants, quantities):
                 self._produced[plant.uid] = float(q)
                 self._stage_name[plant.uid] = s.name
 
     def price_of(self, name):
-        """This year's equilibrium price of the named stage."""
+        """This year's equilibrium price of the named market."""
         return self._prices[name]
 
     def decision_price_of(self, name):
-        """This year's decision price (smoothed equilibrium price) of the named stage."""
+        """This year's decision price (smoothed equilibrium price) of the named market."""
         return self._decision_prices[name]
 
     def production_of(self, name):
-        """This year's total production of the named stage."""
+        """This year's total production on the named market, or of the named stage (a co-product stage: feed processed)."""
         return self._production[name]
 
     def stage_name_of(self, plant):

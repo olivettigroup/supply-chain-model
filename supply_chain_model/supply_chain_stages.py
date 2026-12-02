@@ -2,7 +2,10 @@ import itertools
 
 import numpy as np
 
-from .utils import MIN_PRICE_FACTOR, Sector, SupplyCurve2D, cheapest_covering, find_intersection
+from .utils import (
+    MIN_PRICE_FACTOR, CoProductCurve, Sector, SupplyCurve2D, cheapest_covering, coproduct_feed_value,
+    coproduct_output_capacities, coproduct_quantities, find_intersection,
+)
 
 # Numerical guard: a mine whose remaining reserves fall below this fraction of its capacity is exhausted
 EXHAUSTION_TOLERANCE = 1e-9
@@ -75,6 +78,95 @@ class SupplyPlant:
     def reset_uids(cls):
         """Restart the uid counter. Call before building a chain if you want uids to be reproducible."""
         SupplyPlant._uid_counter = itertools.count()
+
+
+class CoProductPlant(SupplyPlant):
+    def __init__(self, capacity, cost, yields=None, extraction_costs=None, output_capacities=None, intensities=None,
+                 capex=None, years_in_pool=0, synthetic=False, uid=None, name=None):
+        """A processing plant that turns one feed into several separately sold outputs (co-products). It is one
+        physical facility: one capacity, one capex, one pool history.
+
+        Quantities are per tonne of feed: the plant's capacity is its feed capacity, its conversion cost the common
+        processing cost per tonne of feed, and its intensities the parent material per tonne of feed, so its total
+        cost (the cost property) is the cost of processing one tonne of feed. Each output can be extracted from the
+        feed, up to its yield and its own capacity, or left in it; the plant decides on its feed from the value of
+        all the outputs worth extracting, and buys the feed once (utils.coproduct_quantities).
+
+        Args:
+            capacity (float): Feed capacity per year.
+            cost (float): Cost per tonne of feed. Given to a supply curve (CoProductCurve), it is taken as quoted at the
+                curve's upstream prices and split into conversion cost and input cost, as for SupplyPlant.
+            yields (dict, optional): {output: output per tonne of feed}. Defaults to None: the stage's own, set when
+                the plant joins its supply curve.
+            extraction_costs (dict, optional): {output: extra cost per tonne of that output}. Defaults to None: the
+                stage's own, set when the plant joins its supply curve.
+            output_capacities (dict, optional): {output: capacity per year of that output}. Outputs left out are
+                limited by the feed only. Defaults to None.
+            intensities (dict, optional): {parent market: parent material per tonne of feed}. Defaults to None: the
+                stage's own.
+            capex (float, optional): Total capex of the facility. Defaults to None.
+            years_in_pool (int, optional): Full years spent in the current pool. Defaults to 0.
+            synthetic (bool, optional): True for plants the model or the data generator created. Defaults to False.
+            uid (int, optional): Stable identifier. Defaults to the next value of the shared counter.
+            name (str, optional): Label from the input data, kept in the records. Defaults to None.
+        """
+        super().__init__(capacity, cost, intensities=intensities, capex=capex, years_in_pool=years_in_pool,
+                         synthetic=synthetic, uid=uid, name=name)
+        self.yields = None if yields is None else dict(yields)
+        self.extraction_costs = None if extraction_costs is None else dict(extraction_costs)
+        self.output_capacities = dict(output_capacities or {})
+
+    def output_arrays(self, outputs):
+        """(yields, extraction costs, own output capacities) as one-row arrays over the given outputs."""
+        return (np.array([[self.yields.get(o, 0.0) for o in outputs]], dtype=float),
+                np.array([[self.extraction_costs.get(o, 0.0) for o in outputs]], dtype=float),
+                np.array([[self.output_capacities.get(o, np.inf) for o in outputs]], dtype=float))
+
+    def output_capacity(self):
+        """{output: capacity per year} (utils.coproduct_output_capacities)."""
+        outputs = list(self.yields)
+        yields, _, own = self.output_arrays(outputs)
+        return dict(zip(outputs, coproduct_output_capacities([self.capacity], yields, own)[0].tolist()))
+
+    def feed_value(self, prices):
+        """What a tonne of feed is worth at given output prices {output: price} (utils.coproduct_feed_value)."""
+        outputs = list(self.yields)
+        yields, extraction, own = self.output_arrays(outputs)
+        return float(coproduct_feed_value([prices[o] for o in outputs], [self.capacity], yields, extraction, own)[0][0])
+
+    def quantities(self, prices, parent_prices, eta):
+        """Outputs made and feed processed at given prices (utils.coproduct_quantities).
+
+        Args:
+            prices (dict): {output: price}.
+            parent_prices (dict): {parent market: price}.
+            eta (float): The stage's supply elasticity.
+
+        Returns:
+            tuple: ({output: quantity}, feed processed).
+        """
+        outputs = list(self.yields)
+        yields, extraction, own = self.output_arrays(outputs)
+        made, feed = coproduct_quantities([prices[o] for o in outputs], [self.capacity],
+                                          [self.conversion_cost + self.input_cost(parent_prices)], yields, extraction,
+                                          own, eta)
+        return dict(zip(outputs, made[0].tolist())), float(feed[0])
+
+    def operating_profit(self, prices, parent_prices, eta):
+        """Yearly operating profit at given prices: sum over outputs of (price - extraction cost) * quantity, less
+        (common processing cost + input cost per tonne of feed) * feed. The feed is paid for once.
+
+        Args:
+            prices (dict): {output: price}.
+            parent_prices (dict): {parent market: price}.
+            eta (float): The stage's supply elasticity.
+
+        Returns:
+            float: The profit.
+        """
+        made, feed = self.quantities(prices, parent_prices, eta)
+        revenue = sum((prices[o] - self.extraction_costs.get(o, 0.0))*q for o, q in made.items())
+        return revenue - (self.conversion_cost + self.input_cost(parent_prices))*feed
 
 
 class Mine(SupplyPlant):
@@ -290,9 +382,10 @@ class PoolContext:
         self.ctx = ctx
         self.params = stage.params
         self.year = ctx.year
-        # Last year's values for this stage, and its parents' decision prices {parent name: price}
-        self.decision_price = ctx.decision_price_of(stage.name)
-        self.parent_decision_prices = {parent.name: ctx.decision_price_of(parent.name) for parent in stage.parents}
+        # Last year's values for this stage (one per output for a co-product stage), and the decision prices of the
+        # markets it buys from {parent market: price}
+        self.decision_price = stage.from_markets({m: ctx.decision_price_of(m) for m in stage.markets})
+        self.parent_decision_prices = {m: ctx.decision_price_of(m) for m in getattr(stage.supply, "parent_names", [])}
 
     def capacity_of(self, pool_name):
         """Total nameplate capacity sitting in one pool."""
@@ -409,9 +502,14 @@ def plant_npv(plant, prices, parent_prices, params):
       plant learns from construction on: c_k = conversion_cost * (1 - plant_learning_rate)**k.
     - Each year is discounted by (1 + discount_rate)**k.
 
+    A co-product plant (CoProductPlant) runs each year every output worth extracting (price above its extraction
+    cost) at its capacity, with cash flow sum over those outputs of (p_output_k - extraction cost) * output capacity
+    - (c_k + input cost per tonne of feed) * feed, the feed paid for once: what the most feed-hungry of them needs.
+
     Args:
         plant (SupplyPlant): The candidate plant, with capacity, conversion_cost, intensities and capex set.
-        prices (array): Expected price of the stage in each of the plant_life production years.
+        prices (array): Expected price of the stage in each of the plant_life production years; for a co-product
+            plant, {output: those prices}.
         parent_prices (dict): {parent stage name: expected price in those years} ({} for a stage with
             no parent).
         params (ModelParams): Model parameters.
@@ -429,7 +527,17 @@ def plant_npv(plant, prices, parent_prices, params):
     cost = plant.conversion_cost*(1 - params.plant_learning_rate)**k[build:]
 
     cash = -capex
-    cash[build:] += (prices - cost - plant.input_cost(parent_prices))*plant.capacity
+    if isinstance(plant, CoProductPlant):
+        made = plant.output_capacity()
+        margins = {o: prices[o] - plant.extraction_costs.get(o, 0.0) for o in made}
+        feed = np.zeros(life)
+        for o, q in made.items():
+            if plant.yields[o] > 0:
+                feed = np.maximum(feed, np.where(margins[o] > 0, q/plant.yields[o], 0.0))
+        revenue = sum(np.maximum(margins[o], 0.0)*q for o, q in made.items())
+        cash[build:] += revenue - (cost + plant.input_cost(parent_prices))*feed
+    else:
+        cash[build:] += (prices - cost - plant.input_cost(parent_prices))*plant.capacity
     return present_value(cash, params.discount_rate), present_value(capex, params.discount_rate)
 
 
@@ -496,7 +604,11 @@ def positive_npv(plants, ctx):
 def switch_off_gap(plant, ctx):
     """How far last year's decision price sits above the price below which a processing plant supplies
     nothing: P - MIN_PRICE_FACTOR * (conversion_cost + sum over parents of intensity * P_parent), at
-    decision prices."""
+    decision prices. For a co-product plant, per tonne of feed: what a tonne of feed is worth at the decision prices
+    (CoProductPlant.feed_value) - MIN_PRICE_FACTOR * the cost of a tonne of feed."""
+    if isinstance(plant, CoProductPlant):
+        cost = plant.conversion_cost + plant.input_cost(ctx.parent_decision_prices)
+        return plant.feed_value(ctx.decision_price) - MIN_PRICE_FACTOR*cost
     cost = plant.conversion_cost + plant.input_cost(ctx.parent_decision_prices)
     return ctx.decision_price - MIN_PRICE_FACTOR*cost
 
@@ -570,7 +682,10 @@ class SupplyChainStage():
         if demand.sectors and demand.base_price is None:
             raise ValueError(f"Stage {name!r} has sectors drawing from it but its CompositeDemand has no base_price.")
         for sector in demand.sectors:
-            sector.set_base_price(name, demand.base_price)
+            for market in self.markets:
+                if sector.draws_from(market):
+                    sector.set_base_price(market, demand.base_price[market] if isinstance(demand.base_price, dict)
+                                          else demand.base_price)
         self.p_eq = None
         # Set by SupplyChain: the smoothed price supply decisions respond to, and the model parameters
         self.decision_price = None
@@ -608,6 +723,24 @@ class SupplyChainStage():
         """
         self.supply.set_plants(plants)
 
+    @property
+    def markets(self):
+        """The markets the stage sells on: one per output for a co-product stage, else one named after the stage."""
+        return list(self.supply.outputs) if isinstance(self.supply, CoProductCurve) else [self.name]
+
+    def by_market(self, value):
+        """{market: value} from a per-stage value (p_eq, decision_price): a number for a one-market stage, a
+        {market: value} dict for a co-product stage."""
+        return dict(value) if isinstance(self.supply, CoProductCurve) else {self.name: value}
+
+    def from_markets(self, values):
+        """The per-stage value (a number, or a dict for a co-product stage) from {market: value}."""
+        return {m: values[m] for m in self.markets} if isinstance(self.supply, CoProductCurve) else values[self.name]
+
+    def draws_from(self, market):
+        """True if the stage buys from the market."""
+        return market in getattr(self.supply, "parent_names", [])
+
     def parent_prices(self, prices):
         """This stage's parent prices in its supply curve's order (parent_names), as its curve takes them.
 
@@ -630,7 +763,8 @@ class SupplyChainStage():
         Returns:
             float: Upstream quantity.
         """
-        return self.supply.upstream_demand(stage_name, prices[self.name], self.parent_prices(prices))
+        own = [prices[m] for m in self.markets] if isinstance(self.supply, CoProductCurve) else prices[self.name]
+        return self.supply.upstream_demand(stage_name, own, self.parent_prices(prices))
 
     def demand_at(self, p):
         """Quantity demanded from this stage at price(s) p, with everything else held: each child stage
@@ -643,6 +777,9 @@ class SupplyChainStage():
         Returns:
             float or array: Quantity demanded at each price.
         """
+        if isinstance(self.supply, CoProductCurve) or any(isinstance(d.supply, CoProductCurve) for d in self.demand.stages):
+            raise NotImplementedError(f"Stage {self.name!r}: demand at a single price isn't defined around a co-product "
+                                      "stage, which has a price per output.")
         p_arr = np.atleast_1d(np.asarray(p, dtype=float))
         quantity = np.zeros_like(p_arr)
         for i, pi in enumerate(p_arr):
@@ -957,7 +1094,8 @@ class ProcessingStage(SupplyChainStage):
         5. Learning on every construction and operating plant except recycled supply (_learn).
         6. construction -> operating after plant_construction_time years.
         7. The technology frontier moves on a year (_advance_frontier).
-        8. Expansion with template plants at the frontier (_expand), measured on last year's pools.
+        8. Expansion with template plants at the frontier and, with build_proposed, known proposed projects
+           (_expand), measured on last year's pools.
         9. Waste-stream capacities from their source flows (WasteStream.step) and the recycled-supply
            stock (RecycledSupply.step).
         10. The supply curve is rebuilt from the operating pool, at last year's parent prices.
@@ -987,7 +1125,7 @@ class ProcessingStage(SupplyChainStage):
         self.pipeline.move(self.pools, "construction", "operating", after_years(params.plant_construction_time),
                            pool_ctx, moved)
         self._advance_frontier()
-        self._expand(pool_ctx, last_operating, last_regular)
+        self._expand(pool_ctx, last_operating, last_regular, moved)
 
         for plant in self.pools["operating"]:
             if not is_regular(plant):
@@ -995,7 +1133,7 @@ class ProcessingStage(SupplyChainStage):
 
         self.set_plants(self.pools["operating"])
         if isinstance(self.supply, SupplyCurve2D):
-            self.supply.set_upstream_prices(self.parent_prices({p.name: ctx.price_of(p.name) for p in self.parents}))
+            self.supply.set_upstream_prices(self.parent_prices({m: ctx.price_of(m) for m in self.supply.parent_names}))
 
     def _learn(self):
         """Learning: conversion cost falls by plant_learning_rate for every plant in construction or
@@ -1010,24 +1148,28 @@ class ProcessingStage(SupplyChainStage):
         if self.frontier_cost is not None:
             self.frontier_cost *= (1 - self.params.technology_rate)
 
-    def _expand(self, ctx, last_operating, last_regular):
-        """Expansion: build template plants into construction when a new plant at the technology
-        frontier has a positive NPV.
+    def _expand(self, ctx, last_operating, last_regular, moved):
+        """Expansion: start building new capacity when a new plant at the technology frontier, or (with
+        build_proposed) a known proposed project, has a positive NPV.
 
         The template plant has the frontier conversion cost, the median capacity of last year's regular
-        (non-waste) operating plants, the stage's intensities and capex = capex_intensity * capacity. If
-        its NPV (plant_npv) is positive:
-            PI          = NPV / PV(capex)        (profitability index)
-            build_share = min(max_expansion_share, expansion_speed * PI)
-            n_plants    = build_share * last year's operating capacity / template capacity, rounded to
-                          the nearest whole plant (waste streams count in the operating capacity,
-                          recycled supply doesn't)
-        New plants are synthetic and get a (year, "construction") entry in their pool_history.
+        (non-waste) operating plants, the stage's intensities (and yields) and capex = capex_intensity * capacity.
+        A proposed project is valued on its own capacity, conversion cost and capex (capex_intensity * capacity if
+        it has none). Of the candidates with a positive NPV (plant_npv):
+            PI     = NPV / PV(capex)        (profitability index)
+            budget = min(max_expansion_share, expansion_speed * highest PI) * last year's operating capacity
+        (waste streams count in the operating capacity, recycled supply doesn't). Without eligible proposals the
+        template takes the whole budget: budget / template capacity plants, rounded to the nearest whole plant.
+        With them, the candidates take the budget in order of PI (a proposal first on a tie, then by uid): a
+        proposal moves to construction, the same plant, if its capacity fits in what is left, and is skipped
+        otherwise; the template takes as many whole plants as fit (rounded down). New template plants are
+        synthetic and get a (year, "construction") entry in their pool_history.
 
         Args:
             ctx (PoolContext): Context of this stage.
             last_operating (float): Operating capacity during last year's solve, without recycled supply.
             last_regular (list): Capacities of last year's regular operating plants.
+            moved (set): uids of plants that moved earlier in this step; updated in place.
         """
         params = self.params
         if self.frontier_cost is None or not last_regular or last_operating <= 0:
@@ -1035,18 +1177,55 @@ class ProcessingStage(SupplyChainStage):
 
         capacity = float(np.median(last_regular))
         intensities = getattr(self.supply, "intensities", {})
-        template = SupplyPlant(capacity, self.frontier_cost, intensities=dict(intensities),
-                               capex=self.capex_intensity*capacity, synthetic=True)
-        prices = self.price_path_fn(ctx, self.name, params.plant_life)
+        template = self._new_plant(capacity, intensities)
+        prices = self.from_markets({m: self.price_path_fn(ctx, m, params.plant_life) for m in self.markets})
         parent_prices = {name: self.price_path_fn(ctx, name, params.plant_life) for name in intensities}
-        npv, pv_capex = plant_npv(template, prices, parent_prices, params)
-        if npv <= 0:
-            return
 
-        build_share = min(params.max_expansion_share, params.expansion_speed*npv/pv_capex)
-        n_plants = int(np.floor(build_share*last_operating/capacity + 0.5))
-        for _ in range(n_plants):
-            plant = SupplyPlant(capacity, self.frontier_cost, intensities=dict(intensities),
-                                capex=self.capex_intensity*capacity, synthetic=True)
-            plant.pool_history.append((ctx.year, "construction"))
-            self.pools["construction"].append(plant)
+        def index(plant):
+            npv, pv_capex = plant_npv(plant, prices, parent_prices, params)
+            return npv, npv/pv_capex if pv_capex > 0 else np.inf
+
+        proposals = []
+        if params.build_proposed:
+            for plant in self.pools["proposed"]:
+                if plant.capex is None:
+                    plant.capex = self.capex_intensity*plant.capacity
+                npv, pi = index(plant)
+                if npv > 0:
+                    proposals.append((pi, plant))
+        npv, pi = index(template)
+        candidates = proposals + ([(pi, template)] if npv > 0 else [])
+        if not candidates:
+            return
+        budget = min(params.max_expansion_share, params.expansion_speed*max(c[0] for c in candidates))*last_operating
+
+        def build(n):
+            for _ in range(n):
+                plant = self._new_plant(capacity, intensities)
+                plant.pool_history.append((ctx.year, "construction"))
+                self.pools["construction"].append(plant)
+
+        if not proposals:
+            build(int(np.floor(budget/capacity + 0.5)))
+            return
+        chosen = []
+        for _, plant in sorted(candidates, key=lambda c: (-c[0], c[1] is template, c[1].uid)):
+            if plant is template:
+                n = int(budget//capacity)
+                build(n)
+                budget -= n*capacity
+            elif plant.capacity <= budget:
+                chosen.append(plant)
+                budget -= plant.capacity
+        self.pipeline.move(self.pools, "proposed", "construction", lambda plants, _: [p for p in plants if p in chosen],
+                           ctx, moved)
+
+    def _new_plant(self, capacity, intensities):
+        """A plant built now: at the technology frontier, with the stage's intensities (and yields, for a co-product
+        stage) and capex = capex_intensity * capacity."""
+        if isinstance(self.supply, CoProductCurve):
+            return CoProductPlant(capacity, self.frontier_cost, yields=dict(self.supply.yields),
+                                  extraction_costs=dict(self.supply.extraction), intensities=dict(intensities),
+                                  capex=self.capex_intensity*capacity, synthetic=True)
+        return SupplyPlant(capacity, self.frontier_cost, intensities=dict(intensities),
+                           capex=self.capex_intensity*capacity, synthetic=True)
