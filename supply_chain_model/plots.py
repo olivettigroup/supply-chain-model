@@ -1,4 +1,5 @@
-"""Plotting functions of example_code.ipynb, all in one style.
+"""Plotting functions for SCM's notebooks (example_code.ipynb and the REE example), all in one style. Import it as
+``from supply_chain_model import plots``; the package itself doesn't import it, so matplotlib loads only when it is.
 
 Call set_style() once before plotting. Every function draws data you pass it onto a matplotlib Axes
 (or Figure) that you create, with plt.subplots or panels; none of them reads the model.
