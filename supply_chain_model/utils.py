@@ -249,7 +249,7 @@ class SupplyCurve:
         return supply.item() if np.isscalar(p) else supply
 
 class SupplyCurve2D():
-    def __init__(self, plants, intensities, ref_parent_prices, eta=0.1):
+    def __init__(self, plants, intensities, ref_parent_prices, eta=0.1, routes=None):
         """Supply curve of a stage that buys from one or more parent stages.
 
         Each plant's primitive cost is its conversion cost (non-material cost per unit of output). Its
@@ -257,15 +257,21 @@ class SupplyCurve2D():
 
         Args:
             plants (list): List of supply plants. Their cost is the total cost quoted at ref_parent_prices.
-            intensities (dict): {parent stage name: parent material per unit of output}. Its keys are the
-                stage's parents; plants that don't set their own intensities (plant.intensities is None)
-                get these.
+            intensities (dict): {parent stage name: parent material per unit of output}. Plants that don't
+                set their own intensities (plant.intensities is None) get these. Without routes, its keys
+                are the stage's parents.
             ref_parent_prices (dict): {parent stage name: price} the plants' costs are quoted at. Only used
                 here, to split each total cost into conversion cost and input cost.
             eta (float, optional): Elasticity for the marginal price curves. Defaults to 0.1.
+            routes (dict, optional): {route: {"intensities": {parent: intensity}, ...}}, the ways the stage
+                can make its output, for a stage whose plants buy different inputs (e.g. light or heavy feed);
+                each plant follows one. The stage's parents are those of every route. Defaults to None: one
+                route, None, with `intensities`.
         """
         self.intensities = dict(intensities)
-        self.parent_names = list(self.intensities)
+        self.routes = ({None: {"intensities": dict(intensities)}} if routes is None
+                       else {route: dict(r) for route, r in routes.items()})
+        self.parent_names = list(dict.fromkeys(p for r in self.routes.values() for p in r["intensities"]))
         # Last year's parent prices, in parent_names order; the stage moves them with its parents' prices
         # every year
         self.p_u = np.array([ref_parent_prices[name] for name in self.parent_names], dtype=float)
@@ -393,7 +399,7 @@ class SupplyCurve2D():
         return demand.item() if np.isscalar(p_d) else demand
     
 class CoProductCurve(SupplyCurve2D):
-    def __init__(self, plants, yields, extraction_costs, intensities, ref_parent_prices, eta=0.1):
+    def __init__(self, plants, yields, extraction_costs, intensities, ref_parent_prices, eta=0.1, routes=None):
         """Supply curve of a co-product stage: plants (CoProductPlant) process one feed, bought from the parents,
         into several outputs, each sold on its own market, deciding on the feed from the value of all the outputs
         (coproduct_quantities). Capacities and the cost properties of SupplyCurve2D are per tonne of feed;
@@ -408,11 +414,13 @@ class CoProductCurve(SupplyCurve2D):
             intensities (dict): {parent market: parent material per tonne of feed}.
             ref_parent_prices (dict): {parent market: price} the plants' costs are quoted at.
             eta (float, optional): Elasticity of each plant's response above its cost. Defaults to 0.1.
+            routes (dict, optional): As for SupplyCurve2D; a route may also give "yields" {output: yield},
+                for its plants that don't set their own. Defaults to None.
         """
         self.yields = dict(yields)
         self.extraction = dict(extraction_costs)
         self.outputs = list(self.yields)
-        super().__init__(plants, intensities, ref_parent_prices, eta)
+        super().__init__(plants, intensities, ref_parent_prices, eta, routes)
 
     def _quote(self, plants):
         """As SupplyCurve2D._quote; plants without their own yields or extraction costs get the curve's."""

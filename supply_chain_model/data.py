@@ -28,7 +28,7 @@ NAN = np.nan
 SHEETS = {
     "stages": {
         "stage": ("", "Stage name, unique."),
-        "type": ("", "'mining' or 'processing'. A mining stage must be the root (it buys from no stage)."),
+        "type": ("", "'mining' or 'processing'. A mining stage must be a root (it buys from no stage)."),
         "eta": (NAN, "Supply elasticity of each plant once the price is above its cost."),
         "quantity_unit": ("", "Unit of the stage's quantities (e.g. t)."),
         "price_unit": ("", "Unit of the stage's prices (e.g. $/t)."),
@@ -43,6 +43,9 @@ SHEETS = {
         "ref_parent_price": (NAN, "Parent price at which the stage's plant costs in `plants` are quoted. Blank: the "
                                   "parent's base_price (or the price the fill-in works out for it); 0 when it has none, "
                                   "so the costs leave this input out."),
+        "route": ("", "For a stage whose plants buy different inputs (e.g. light or heavy feed): the route this input "
+                      "belongs to. Each plant follows one route and buys only that route's inputs. Blank on every row "
+                      "of a stage without routes."),
     },
     "stage_outputs": {
         "stage": ("", "Co-product processing stage: one feed, several outputs, each sold on its own market."),
@@ -68,6 +71,8 @@ SHEETS = {
         "reserves": (NAN, "Remaining reserves in quantity units (mines). Blank: default_reserve_life x capacity."),
         "years_in_pool": (0, "Full years already spent in the current pool."),
         "synthetic": (False, "True for plants made by the generator or the stage-summary fill."),
+        "route": ("", "Processing plants of a stage with routes (Stage inputs): the route the plant follows. Blank: "
+                      "the stage's first route."),
         "capacity_ratio": (NAN, "Waste streams: share of the source stage's production that becomes scrap."),
         "source": ("", "Waste streams: stage whose production feeds the stream (blank: its own stage)."),
         "mode": ("", "Waste streams: 'flow' or 'stock' (blank: flow)."),
@@ -78,7 +83,18 @@ SHEETS = {
         "output": ("", "One of the stage's outputs."),
         "capacity": (NAN, "The plant's own capacity for that output. Blank: yield x feed capacity."),
         "extraction_cost": (NAN, "Extra cost per unit of that output. Blank: the stage's."),
-        "yield": (NAN, "The plant's output per unit of feed. Blank: the stage's; 0: the plant can't make it."),
+        "yield": (NAN, "The plant's output per unit of feed. Blank: its route's (Route outputs), else the stage's; 0: "
+                       "the plant can't make it."),
+    },
+    "route_outputs": {
+        "stage": ("", "Co-product stage with routes (Stage inputs)."),
+        "route": ("", "One of its routes."),
+        "output": ("", "One of the stage's outputs."),
+        "yield": (NAN, "Output per unit of feed on that route, for its plants that don't give their own. Blank (on one "
+                       "route of a stage at most): worked out by the fill-in from demand and the feed the route's parent "
+                       "supplies."),
+        "yield_low": (NAN, "Lowest yield the data supports, to check a worked-out yield against. Optional."),
+        "yield_high": (NAN, "Highest yield the data supports, to check a worked-out yield against. Optional."),
     },
     "stage_summaries": {
         "stage": ("", "Stage whose pool is filled."),
@@ -96,7 +112,8 @@ SHEETS = {
     "demand_sectors": {
         "sector": ("", "Sector name (e.g. EVs)."),
         "volume_unit": ("", "Unit of the sector's volume (e.g. vehicles sold)."),
-        "V0": (NAN, "Driver in the first year."),
+        "V0": (NAN, "Driver in the first year. Blank, for a sector buying one output of a stage with several outputs: "
+                    "what that output's market makes at base prices, less its other demand (fill-in)."),
         "cagr": (0.0, "Driver growth rate at the start of the run."),
         "phi": (1.0, "Factor by which volume growth is scaled by end_year (1: constant growth)."),
         "chi": (1.0, "Factor by which every intensity of the sector has changed by end_year (1: constant)."),
@@ -129,7 +146,7 @@ SHEETS = {
     "fill_log": {
         "sheet": ("", "Input table of the cell the fill-in wrote (plants, stages, stage_inputs, ...)."),
         "stage": ("", "Stage of the row, where it has one."),
-        "item": ("", "The row within its stage: plant name, parent, pool or sector."),
+        "item": ("", "The row within its stage: plant name, parent, pool, sector or route."),
         "column": ("", "The column written."),
         "value": (NAN, "The value written."),
         "status": ("", "default (a fixed default for a blank cell), drawn (a seeded draw from the stage's plants), "
@@ -149,6 +166,8 @@ TITLES = {
                                    "in any pool. Rename the sheet after the stage; empty plant sheets are ignored."),
     "plant_outputs": ("Plant outputs", "Per-output facts of co-product plants: own output capacity, extraction cost "
                                        "and yield. Optional."),
+    "route_outputs": ("Route outputs", "Yields of each route of a co-product stage with routes, where they differ from "
+                                       "the stage's. Optional."),
     "stage_summaries": ("Stage summaries", "Totals and cost percentiles of a stage's pool (or, for a stage given at "
                                            "minimum detail, a plant count and typical conversion cost), used to fill "
                                            "in the plants the plant sheets lack."),
@@ -167,7 +186,7 @@ PLANT_SHEET_COLUMNS = {
     "mining": ["plant_name", "pool", "capacity", "cost", "grade", "capex", "reserves", "years_in_pool",
                "synthetic"],
     "processing": ["plant_name", "kind", "pool", "capacity", "cost", "capex", "years_in_pool", "synthetic",
-                   "capacity_ratio", "source", "mode"],
+                   "capacity_ratio", "source", "mode", "route"],
 }
 
 PIPELINES = {"mining": MiningStage.POOLS, "processing": ProcessingStage.POOLS}
@@ -194,10 +213,12 @@ class ModelInput:
         plants (dict): One row per plant, in long format (stage and pool are columns).
         demand_sectors (dict): One row per demand sector.
         sector_intensities (dict): One row per sector and stage it draws from.
-        stage_inputs (dict): One row per stage and parent it buys from (none for the root, so a
+        stage_inputs (dict): One row per stage and parent it buys from (none for a root, so a
             one-stage chain can leave it out).
         stage_outputs (dict): One row per output of a co-product stage.
         plant_outputs (dict): One row per co-product plant and output it gives per-output facts for.
+        route_outputs (dict): One row per route and output of a co-product stage with routes, where its yield
+            differs from the stage's.
         recycling_technologies (dict): One row per technology and element it recovers.
         fill_log (dict): One row per input cell the fill-in wrote (load_inputs, fill_from_summaries).
         stage_summaries (dict): One row per (stage, pool) to fill from totals and cost percentiles, or per stage
@@ -211,6 +232,7 @@ class ModelInput:
     stage_inputs: dict = field(default_factory=lambda: _empty("stage_inputs"))
     stage_outputs: dict = field(default_factory=lambda: _empty("stage_outputs"))
     plant_outputs: dict = field(default_factory=lambda: _empty("plant_outputs"))
+    route_outputs: dict = field(default_factory=lambda: _empty("route_outputs"))
     recycling_technologies: dict = field(default_factory=lambda: _empty("recycling_technologies"))
     stage_summaries: dict = field(default_factory=lambda: _empty("stage_summaries"))
     parameters: dict = field(default_factory=lambda: _empty("parameters"))
@@ -250,6 +272,68 @@ def _parents(names, inputs):
         dict: The parents of each stage.
     """
     return {name: {row["parent"]: row for row in inputs if row["stage"] == name} for name in names}
+
+
+def _routes(stage, inputs, route_outputs, yields=None):
+    """The routes of one stage: {route: {"intensities": {parent: intensity}, "yields": {output: yield}}}, in the
+    order its Stage inputs rows first name them, or {None: ...} with every parent for a stage without routes. A
+    route's yields are the stage's, replaced by its Route outputs rows.
+
+    Args:
+        stage (str): The stage.
+        inputs (list): Rows of the stage_inputs table.
+        route_outputs (list): Rows of the route_outputs table.
+        yields (dict, optional): {output: the stage's yield}, for a co-product stage. Defaults to None.
+
+    Returns:
+        dict: The routes.
+    """
+    rows = [r for r in inputs if r["stage"] == stage]
+    names = [None] if all(_missing(r["route"]) for r in rows) else list(dict.fromkeys(r["route"] for r in rows))
+    return {name: {"intensities": {r["parent"]: float(r["intensity"]) for r in rows
+                                   if name is None or r["route"] == name},
+                   "yields": {**(yields or {}), **{r["output"]: float(r["yield"]) for r in route_outputs
+                                                   if r["stage"] == stage and r["route"] == name}}}
+            for name in names}
+
+
+def _route_of(plant, routes):
+    """The route a plant row follows: its own, else its stage's first (None for a stage without routes)."""
+    return plant.get("route") if not _missing(plant.get("route")) else next(iter(routes))
+
+
+def _route_shares(stage, routes, plants):
+    """{route: share of the stage's known operating capacity on it}; everything on the first route when no
+    operating capacity is known."""
+    capacity = dict.fromkeys(routes, 0.0)
+    for p in plants:
+        if p["stage"] == stage and p["pool"] == "operating" and not _missing(p["capacity"]):
+            route = _route_of(p, routes)
+            if route in capacity:
+                capacity[route] += float(p["capacity"])
+    total = sum(capacity.values())
+    if total <= 0:
+        return {route: float(i == 0) for i, route in enumerate(routes)}
+    return {route: c/total for route, c in capacity.items()}
+
+
+def _route_feeds(routes, outputs, quantities):
+    """{route: feed} of a co-product stage's routes that makes their outputs come as close as possible to the given
+    quantities: non-negative least squares on the routes' yields, each output's error relative to its quantity.
+
+    Args:
+        routes (dict): The stage's routes (_routes), with their yields.
+        outputs (list): The stage's outputs.
+        quantities (dict): {output: quantity wanted}.
+
+    Returns:
+        dict: The feed of each route (0 for a route the fit doesn't use).
+    """
+    from scipy.optimize import nnls
+    scale = np.array([1/quantities[o] if quantities[o] > 0 else 0.0 for o in outputs])
+    yields = np.array([[routes[r]["yields"][o] for r in routes] for o in outputs])*scale[:, None]
+    feeds, _ = nnls(yields, np.array([quantities[o] for o in outputs])*scale)
+    return dict(zip(routes, feeds.tolist()))
 
 
 def _markets(stages, outputs):
@@ -358,7 +442,7 @@ def _fill(log, sheet, row, column, value, status, rule):
 
 def _log(log, sheet, row, column, value, status, rule):
     """Append a fill-log entry about a row (arguments as for _fill)."""
-    item = next((row[key] for key in ("plant_name", "parent", "pool", "sector") if not _missing(row.get(key))), "")
+    item = next((row[key] for key in ("plant_name", "parent", "pool", "sector", "route") if not _missing(row.get(key))), "")
     log.append({"sheet": sheet, "stage": row.get("stage", ""), "item": item, "column": column, "value": value,
                 "status": status, "rule": rule})
 
@@ -533,7 +617,8 @@ MINIMUM_FILL = {
     "reserve_life_range": (15, 40),       # range of mines' full reserves, in years of capacity
     "incentive_cost_spread": 1.5,         # incentive and developing mine costs capped at this x the break-even cost
     "resource_years": 300,                # resource-pool reserves, in years of base production
-    "resource_cost_max_factor": 3,        # resource mine costs spread from the break-even cost up to this x it
+    "resource_cost_min_factor": 0.7,      # resource mine costs spread from this x the break-even cost ...
+    "resource_cost_max_factor": 3,        # ... up to this x it
     "capex_price_ratio": 1.4,             # mining capex_intensity = this x the mining price
     "processing_cost_steepness": 1.5,     # P90 / P25 ratio of processing conversion costs
     "plant_capex_conversion_ratio": 3.0,  # processing capex_intensity = this x the median conversion cost
@@ -543,15 +628,18 @@ MINIMUM_FILL = {
 }
 
 
-def _starting_costs(costs, capacities, price):
-    """Starting costs of a minimum-detail stage's operating plants: the costliest share_above_price of capacity spread
-    evenly, by rank, from just above the price to max_cost_factor x the price; every other plant capped at
-    (1 - max_cost_margin) x the price."""
+def _starting_costs(costs, capacities, price, floor=0.0):
+    """Starting costs of a minimum-detail stage's operating plants, measured on the value the stage adds above a floor
+    every plant pays (a processing stage's input cost; 0 for mines): the costliest share_above_price of capacity spread
+    evenly, by rank, from just above the price to floor + max_cost_factor x (price - floor); every other plant capped at
+    floor + (1 - max_cost_margin) x (price - floor). Measuring on the value added keeps a stage whose input is most of
+    its price from having every plant's conversion cost squeezed to one value."""
+    room = max(price - floor, 1e-12*price)
     order = np.argsort(costs)
     before = (np.cumsum(capacities[order]) - capacities[order])/capacities.sum()
     tail = order[before >= 1 - MINIMUM_FILL["share_above_price"]]
-    capped = np.minimum(costs, (1 - MINIMUM_FILL["max_cost_margin"])*price)
-    capped[tail] = price*np.linspace(1.0, MINIMUM_FILL["max_cost_factor"], len(tail) + 1)[1:]
+    capped = np.minimum(costs, floor + (1 - MINIMUM_FILL["max_cost_margin"])*room)
+    capped[tail] = floor + room*np.linspace(1.0, MINIMUM_FILL["max_cost_factor"], len(tail) + 1)[1:]
     return capped
 
 
@@ -606,10 +694,17 @@ def _minimum_mines(log, name, eta, q0, growth, p0, capex_intensity, n_operating,
     n_new = max(n_operating - len(given), len(slotted), 1)
     capacities, costs = generate_cost_curve(n_new, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
                                             cost_quantiles=((25, p90/k["cost_curve_steepness"]), (90, p90)))
-    costs = _with_observed(log, name, "operating", costs, [p["cost"] for p in given + slotted if not _missing(p["cost"])], p0)
-    costs = _starting_costs(np.maximum(costs, MIN_GENERATED_COST_FRACTION*p0), capacities, p0)
+    costs = _with_observed(log, name, "operating", np.maximum(costs, MIN_GENERATED_COST_FRACTION*p0),
+                           [p["cost"] for p in given + slotted if not _missing(p["cost"])], p0)
+    costs = _starting_costs(costs, capacities, p0)
     operating_lives = lives(n_new)
-    remaining_years = operating_lives*rng.uniform(0.0, 1.0, n_new)
+    # Reserves partly used, spread so that about the same capacity runs out each year: mines in random order, each
+    # one's remaining share of its life its place in the cumulative capacity (a uniform draw would let a few large
+    # mines run out in the same year)
+    order = rng.permutation(n_new)
+    place = np.empty(n_new)
+    place[order] = (np.cumsum(capacities[order]) - capacities[order]/2)/capacities.sum()
+    remaining_years = operating_lives*place
     _slot_costs(slotted, costs)
     _draw_costs(log, given, costs, rng, "minimum detail: drawn from the operating mines' costs")
     known_supply = sum(float(plant_quantities(
@@ -689,11 +784,58 @@ def _minimum_mines(log, name, eta, q0, growth, p0, capex_intensity, n_operating,
     if resource_reserves > 0:
         n = max(1, int(round(n_operating*resource_reserves/(q0*np.mean(k["reserve_life_range"])))), len(slotted))
         caps, pool_costs = generate_cost_curve(n, 1.0, rng=rng, capacity_log_sd=capacity_log_sd,
-                                               cost_bounds=(c_star, k["resource_cost_max_factor"]*c_star))
+                                               cost_bounds=(k["resource_cost_min_factor"]*c_star,
+                                                            k["resource_cost_max_factor"]*c_star))
         resource_lives = lives(n)
         caps = caps*resource_reserves/np.sum(caps*resource_lives)
         rows += add_pool("resource", given, slotted, caps, pool_costs, reserves=resource_lives*caps)
     return rows
+
+
+def _steady_index(growth, params):
+    """The profitability index (NPV / PV of capex) of a new plant at which the expansion rule builds a stage's demand
+    growth each year: growth / expansion_speed (0 for a stage that doesn't grow). Values the fill-in derives for a
+    processing stage (typical conversion cost, capex intensity, price) aim at it rather than at break-even, so a growing
+    stage starts out building as fast as its demand grows instead of waiting for a shortage to raise its price."""
+    return max(growth, 0.0)/params.expansion_speed
+
+
+def _steady_capex(name, plant, prices, parent_prices, target, params, fallback):
+    """Capex per unit of capacity at which a new plant (given without capex) has the steady-growth profitability index
+    at the given price paths; the fallback, with a warning, when its operating margin doesn't pay for any capex.
+
+    Args:
+        name (str): The stage.
+        plant (SupplyPlant): The template plant, capacity 1, without capex.
+        prices: Its price paths (as for plant_npv).
+        parent_prices (dict): Its parents' price paths.
+        target (float): The steady-growth profitability index (_steady_index).
+        params (ModelParams): Model parameters.
+        fallback (float): Capex intensity used when no capex works.
+
+    Returns:
+        float: The capex intensity.
+    """
+    plant.capex = 0.0
+    margin = plant_npv(plant, prices, parent_prices, params)[0]
+    plant.capex = 1.0
+    pv_unit = plant_npv(plant, prices, parent_prices, params)[1]
+    if margin <= 0:
+        warnings.warn(f"Stage {name!r}: at the base prices a new plant's operating margin pays for no capex; its capex "
+                      f"intensity falls back to {fallback:.6g}, and its price must rise before it expands.")
+        return fallback
+    return float(margin/((1 + target)*pv_unit))
+
+
+def _check_steady(name, plant, prices, parent_prices, target, params):
+    """Warn when a stage given both its conversion cost and its capex has a new plant whose profitability index at the
+    base prices is far from the steady-growth one: below 0 (the price must rise before the stage expands) or above
+    twice it plus 0.5 (the stage expands much faster than its demand grows)."""
+    npv, pv_capex = plant_npv(plant, prices, parent_prices, params)
+    index = npv/pv_capex
+    if index < 0 or index > 2*target + 0.5:
+        warnings.warn(f"Stage {name!r}: its given conversion cost and capex put a new plant's profitability index at "
+                      f"{index:.3g} at the base prices, against {target:.3g} for building as fast as its demand grows.")
 
 
 def _minimum_processing(log, name, eta, intensities, q0, growth, parent_prices, conversion_p50, n_operating, known,
@@ -737,21 +879,26 @@ def _minimum_processing(log, name, eta, intensities, q0, growth, parent_prices, 
     """
     k = MINIMUM_FILL
     paths = {parent: np.full(params.plant_life, p) for parent, p in parent_prices.items()}
+    target = _steady_index(growth, params)
+    given_conversion, given_capex = conversion_p50 is not None, capex_intensity is not None
 
-    def template_npv(conversion_cost, price):
+    def template(conversion_cost, capex):
+        return SupplyPlant(1.0, conversion_cost, intensities=intensities, capex=capex)
+
+    def gap(conversion_cost, price):
         capex = capex_intensity if capex_intensity is not None else k["plant_capex_conversion_ratio"]*conversion_cost
-        template = SupplyPlant(1.0, conversion_cost, intensities=intensities, capex=capex)
-        return plant_npv(template, np.full(params.plant_life, price), paths, params)[0]
+        npv, pv_capex = plant_npv(template(conversion_cost, capex), np.full(params.plant_life, price), paths, params)
+        return npv - target*pv_capex
 
     input_cost = SupplyPlant(1.0, 0.0, intensities=intensities).input_cost(parent_prices)
     if conversion_p50 is None:
         if base_price is None:
             raise ValueError(f"Processing stage {name!r} is given at minimum detail with neither a conversion_p50 nor a "
                              "base_price to work it out from.")
-        if template_npv(1e-9*base_price, base_price) <= 0:
+        if gap(1e-9*base_price, base_price) <= 0:
             raise ValueError(f"Processing stage {name!r}: its base_price {base_price:.6g} doesn't cover its input cost "
                              f"{input_cost:.6g} and capital, so no conversion cost lets a new plant break even.")
-        conversion_p50 = brentq(lambda c: template_npv(c, base_price), 1e-9*base_price, base_price)
+        conversion_p50 = brentq(lambda c: gap(c, base_price), 1e-9*base_price, base_price)
 
     given, slotted = _split([p for p in known if p["pool"] == "operating" and p.get("kind", "plant") != "waste"])
     n_new = max(n_operating - len(given), len(slotted), 1)
@@ -765,11 +912,16 @@ def _minimum_processing(log, name, eta, intensities, q0, growth, parent_prices, 
     frontier = float(np.median(conversion))
     if capex_intensity is None:
         capex_intensity = k["plant_capex_conversion_ratio"]*frontier
+        if given_conversion and base_price is not None:
+            capex_intensity = _steady_capex(name, template(frontier, 0.0), np.full(params.plant_life, base_price), paths,
+                                            target, params, capex_intensity)
     if base_price is None:
-        base_price = brentq(lambda price: template_npv(frontier, price), input_cost + frontier,
-                            input_cost + 20*frontier + 1e-9)
+        base_price = brentq(lambda price: gap(frontier, price), input_cost + frontier, input_cost + 20*frontier + 1e-9)
+    elif given_conversion and given_capex:
+        _check_steady(name, template(frontier, capex_intensity), np.full(params.plant_life, base_price), paths, target,
+                      params)
     conversion = np.maximum(conversion, MIN_GENERATED_COST_FRACTION*base_price)
-    totals = _starting_costs(conversion + input_cost, capacities, base_price)
+    totals = _starting_costs(conversion + input_cost, capacities, base_price, input_cost)
     _slot_costs(slotted, totals)
     _draw_costs(log, given, totals, rng, "minimum detail: drawn from the operating plants' costs")
     known_supply = sum(float(plant_quantities(base_price, np.array([p["capacity"]]), np.array([p["cost"]]), eta).sum())
@@ -804,13 +956,13 @@ def _minimum_processing(log, name, eta, intensities, q0, growth, parent_prices, 
 
 
 def _output_facts(plants, outputs, yields, extraction, facts):
-    """Per-output arrays of co-product plant rows, from Plant outputs (the stage's yield and extraction cost where a
-    plant gives none).
+    """Per-output arrays of co-product plant rows, from Plant outputs (its route's yield and the stage's extraction
+    cost where a plant gives none).
 
     Args:
         plants (list): The plants' rows.
         outputs (list): The stage's outputs.
-        yields (dict): {output: the stage's yield}.
+        yields (list): {output: yield} of each plant's route, one per plant.
         extraction (dict): {output: the stage's extraction cost}.
         facts (list): Rows of the plant_outputs table.
 
@@ -820,14 +972,15 @@ def _output_facts(plants, outputs, yields, extraction, facts):
     by_key = {(r["stage"], r["plant_name"], r["output"]): r for r in facts}
     rows = [[by_key.get((p["stage"], p["plant_name"], o), {}) for o in outputs] for p in plants]
     shape = (len(plants), len(outputs))
-    return (np.array([[_value(r.get("yield"), yields[o]) for r, o in zip(row, outputs)] for row in rows], dtype=float).reshape(shape),
+    return (np.array([[_value(r.get("yield"), own[o]) for r, o in zip(row, outputs)] for row, own in zip(rows, yields)],
+                     dtype=float).reshape(shape),
             np.array([[_value(r.get("extraction_cost"), extraction[o]) for r, o in zip(row, outputs)] for row in rows],
                      dtype=float).reshape(shape),
             np.array([[_value(r.get("capacity"), np.inf) for r in row] for row in rows], dtype=float).reshape(shape))
 
 
-def _minimum_coproduct(log, name, eta, intensities, yields, extraction, q0, growth, parent_prices, prices, conversion_p50,
-                       n_operating, known, facts, params, rng, capacity_log_sd, capex_intensity=None):
+def _minimum_coproduct(log, name, eta, routes, shares, extraction, q0, growth, parent_prices, prices, conversion_p50,
+                       n_operating, known, facts, params, rng, capacity_log_sd, capex_intensity=None, derive=None):
     """New rows of every pool of a co-product stage given at minimum detail, with its capex intensity and typical
     conversion cost, all per unit of feed.
 
@@ -837,14 +990,24 @@ def _minimum_coproduct(log, name, eta, intensities, yields, extraction, q0, grow
     needing the most feed sets the scale, the others then exceed theirs). The construction pool holds base growth x
     operating capacity x plant_construction_time, at the typical cost. The typical conversion cost, unless given, is
     the one at which a new plant breaks even at the outputs' prices (plant_npv). Known plants take places and costs
-    as in _minimum_processing; their per-output facts come from Plant outputs. Drawn plants take the stage's yields.
+    as in _minimum_processing; their per-output facts come from Plant outputs. On a stage with routes, the drawn
+    operating plants are split between the routes (in drawn order) in proportion to the routes' feeds that make what
+    the known plants don't, each with its route's inputs and yields, and known plants without a cost draw one at
+    their own route's input cost; the template plant follows the first route, and each route gets its own construction
+    pool: base growth x its operating capacity x plant_construction_time, less its known plants under construction.
+
+    A route whose yields are blank (derive) gets them here: the known operating plants on the other routes make what they
+    make at the base prices, the route processes all the feed its parent supplies, and each blank yield is (base quantity
+    - what the others make) / that feed. Every drawn operating plant then follows that route, sized to process that feed
+    (less its known plants' capacity). A yield outside its route's yield_low to yield_high is warned about.
 
     Args:
         log (list): The fill log; appended to.
         name (str): The stage.
         eta (float): The stage's supply elasticity.
-        intensities (dict): {parent market: parent material per unit of feed}.
-        yields (dict): {output: output per unit of feed}.
+        routes (dict): The stage's routes (_routes), the first one first, with their yields.
+        shares (dict): {route: share of the drawn operating plants}, used when the known plants already make every
+            output's base quantity; otherwise the drawn plants' routes split what they don't make (_route_feeds).
         extraction (dict): {output: the stage's extraction cost per unit of it} (_extraction_costs).
         q0 (dict): {output: its base quantity}.
         growth (float): The stage's demand growth rate at the start.
@@ -859,32 +1022,46 @@ def _minimum_coproduct(log, name, eta, intensities, yields, extraction, q0, grow
         capacity_log_sd (float): Spread of plant sizes (see generate_cost_curve).
         capex_intensity (float, optional): Capex per unit of annual feed capacity, if given; else
             plant_capex_conversion_ratio x the median conversion cost.
+        derive (tuple, optional): (route, feed its parent supplies at base prices, {output: (yield_low, yield_high)})
+            for a route whose yields are blank. Defaults to None.
 
     Returns:
-        tuple: (new plant rows, capex intensity, typical conversion cost).
+        tuple: (new plant rows, capex intensity, typical conversion cost, {output: what the operating plants make at
+            the base prices}). The derived yields are written into routes.
 
     Raises:
-        ValueError: If the outputs' prices don't cover the input cost and capital of a new plant.
+        ValueError: If the outputs' prices don't cover the input cost and capital of a new plant, or derived yields
+            come out negative or add up to more than 1.
     """
     k = MINIMUM_FILL
+    first = next(iter(routes))
+    intensities, yields = routes[first]["intensities"], routes[first]["yields"]
     outputs = list(yields)
     paths = {parent: np.full(params.plant_life, p) for parent, p in parent_prices.items()}
     output_paths = {o: np.full(params.plant_life, prices[o]) for o in outputs}
-    input_cost = SupplyPlant(1.0, 0.0, intensities=intensities).input_cost(parent_prices)
+    route_cost = {route: SupplyPlant(1.0, 0.0, intensities=r["intensities"]).input_cost(parent_prices)
+                  for route, r in routes.items()}
+    input_cost = route_cost[first]
 
-    def template_npv(conversion_cost):
+    target = _steady_index(growth, params)
+    given_conversion, given_capex = conversion_p50 is not None, capex_intensity is not None
+
+    def template(conversion_cost, capex):
+        return CoProductPlant(1.0, conversion_cost, yields=yields, extraction_costs=extraction, intensities=intensities,
+                              capex=capex)
+
+    def gap(conversion_cost):
         capex = capex_intensity if capex_intensity is not None else k["plant_capex_conversion_ratio"]*conversion_cost
-        template = CoProductPlant(1.0, conversion_cost, yields=yields, extraction_costs=extraction,
-                                  intensities=intensities, capex=capex)
-        return plant_npv(template, output_paths, paths, params)[0]
+        npv, pv_capex = plant_npv(template(conversion_cost, capex), output_paths, paths, params)
+        return npv - target*pv_capex
 
     if conversion_p50 is None:
         value = sum(yields[o]*max(prices[o] - extraction[o], 0.0) for o in outputs)
-        if template_npv(1e-9*value) <= 0:
+        if gap(1e-9*value) <= 0:
             raise ValueError(f"Co-product stage {name!r}: its outputs' base prices don't cover its input cost "
                              f"{input_cost:.6g} per unit of feed and capital, so no conversion cost lets a new plant "
                              "break even.")
-        conversion_p50 = brentq(template_npv, 1e-9*value, value)
+        conversion_p50 = brentq(gap, 1e-9*value, value)
 
     given, slotted = _split([p for p in known if p["pool"] == "operating"])
     n_new = max(n_operating - len(given), len(slotted), 1)
@@ -892,55 +1069,196 @@ def _minimum_coproduct(log, name, eta, intensities, yields, extraction, q0, grow
                                                  cost_quantiles=((25, 1.0), (90, k["processing_cost_steepness"])))
     conversion = np.maximum(conversion, 1e-3)*conversion_p50/np.median(np.maximum(conversion, 1e-3))
     conversion = _with_observed(log, name, "operating", conversion,
-                                [p["cost"] - input_cost for p in given + slotted if not _missing(p["cost"])])
+                                [p["cost"] - route_cost[_route_of(p, routes)] for p in given + slotted
+                                 if not _missing(p["cost"])])
     frontier = float(np.median(conversion))
     if capex_intensity is None:
         capex_intensity = k["plant_capex_conversion_ratio"]*frontier
-    totals = np.maximum(conversion, MIN_GENERATED_COST_FRACTION*conversion_p50) + input_cost
-    _slot_costs(slotted, totals)
-    _draw_costs(log, given, totals, rng, "minimum detail: drawn from the operating plants' costs")
+        if given_conversion:
+            capex_intensity = _steady_capex(name, template(frontier, 0.0), output_paths, paths, target, params,
+                                            capex_intensity)
+    elif given_conversion:
+        _check_steady(name, template(frontier, capex_intensity), output_paths, paths, target, params)
+    floor = np.maximum(conversion, MIN_GENERATED_COST_FRACTION*conversion_p50)
 
+    def split(shares):
+        # Drawn plant j follows the route whose cumulative share first exceeds (j + 0.5) / n_new
+        bounds = np.cumsum([shares[route] for route in routes])*n_new
+        drawn_routes = [list(routes)[min(int(np.searchsorted(bounds, j + 0.5, side="right")), len(routes) - 1)]
+                        for j in range(n_new)]
+        totals = floor + np.array([route_cost[route] for route in drawn_routes])
+        _slot_costs(slotted, totals)
+        return drawn_routes, totals
+
+    if len(routes) == 1:
+        drawn_routes, totals = split(shares)
+        _draw_costs(log, given, totals, rng, "minimum detail: drawn from the operating plants' costs")
+    else:
+        for route in routes:
+            _draw_costs(log, [p for p in given if _route_of(p, routes) == route], floor + route_cost[route], rng,
+                        "minimum detail: drawn from the operating plants' costs")
     at = [prices[o] for o in outputs]
-    drawn = coproduct_quantities(at, capacities, totals, np.tile([yields[o] for o in outputs], (n_new, 1)),
-                                 np.tile([extraction[o] for o in outputs], (n_new, 1)), np.full((n_new, len(outputs)), np.inf),
-                                 eta)[0].sum(axis=0)
     known_supply = np.zeros(len(outputs))
     if given:
-        known_yields, known_extraction, known_capacity = _output_facts(given, outputs, yields, extraction, facts)
+        known_yields, known_extraction, known_capacity = _output_facts(
+            given, outputs, [routes[_route_of(p, routes)]["yields"] for p in given], extraction, facts)
         known_supply = coproduct_quantities(at, [p["capacity"] for p in given], [p["cost"] for p in given], known_yields,
                                             known_extraction, known_capacity, eta)[0].sum(axis=0)
+    if derive is not None:
+        route, feed, ranges = derive
+        spec = routes[route]["yields"]
+        others = [p for p in given if _route_of(p, routes) != route]
+        made = np.zeros(len(outputs))
+        if others:
+            own, own_extraction, own_capacity = _output_facts(
+                others, outputs, [routes[_route_of(p, routes)]["yields"] for p in others], extraction, facts)
+            made = coproduct_quantities(at, [p["capacity"] for p in others], [p["cost"] for p in others], own,
+                                        own_extraction, own_capacity, eta)[0].sum(axis=0)
+        for j, o in enumerate(outputs):
+            if np.isnan(spec[o]):
+                if q0[o] <= 0:
+                    raise ValueError(f"Route outputs: {o!r} on route {route!r} of {name!r} has a blank yield but no "
+                                     "demand to work it out from; give its yield.")
+                spec[o] = float((q0[o] - made[j])/feed)
+                _log(log, "route_outputs", {"stage": name, "route": route}, "yield", spec[o], "derived",
+                     f"{o}: (base quantity - what the other routes' known plants make) / the feed its parent supplies")
+                low, high = ranges.get(o, (np.nan, np.nan))
+                if (not _missing(low) and spec[o] < low) or (not _missing(high) and spec[o] > high):
+                    warnings.warn(f"Stage {name!r}: the worked-out yield of {o!r} on route {route!r}, {spec[o]:.4g}, is "
+                                  f"outside the range the data supports ({low:.4g} to {high:.4g}).")
+        if min(spec.values()) < 0 or sum(spec.values()) > 1:
+            raise ValueError(f"Stage {name!r}: the worked-out yields on route {route!r} ({spec}) are negative or add up "
+                             "to more than 1: the other routes' known plants and the route's feed don't fit the demand.")
+        if given:
+            known_yields, known_extraction, known_capacity = _output_facts(
+                given, outputs, [routes[_route_of(p, routes)]["yields"] for p in given], extraction, facts)
+            known_supply = coproduct_quantities(at, [p["capacity"] for p in given], [p["cost"] for p in given],
+                                                known_yields, known_extraction, known_capacity, eta)[0].sum(axis=0)
+        feeds = dict.fromkeys(routes, 0.0)
+        feeds[route] = max(feed - sum(p["capacity"] for p in given if _route_of(p, routes) == route), 0.0)
+        shares = {r: float(r == route) for r in routes}
+        drawn_routes, totals = split(shares)
+    elif len(routes) > 1:
+        # The drawn plants make what the known ones don't, so their routes split the rest of each output's demand
+        feeds = _route_feeds(routes, outputs, {o: max(q0[o] - known_supply[j], 0.0) for j, o in enumerate(outputs)})
+        if sum(feeds.values()) > 0:
+            shares = {route: f/sum(feeds.values()) for route, f in feeds.items()}
+        drawn_routes, totals = split(shares)
+    drawn, drawn_feed = coproduct_quantities(
+        at, capacities, totals, np.array([[routes[route]["yields"][o] for o in outputs] for route in drawn_routes]),
+        np.tile([extraction[o] for o in outputs], (n_new, 1)), np.full((n_new, len(outputs)), np.inf), eta)
+    drawn = drawn.sum(axis=0)
     scales = [(q0[o] - known_supply[j])/drawn[j] for j, o in enumerate(outputs) if drawn[j] > 0]
     scale = max(scales, default=0.0)
-    if scale < 0:
+    if len(routes) > 1 and sum(feeds.values()) > 0:
+        # Each route's drawn plants process the feed that route needs at the base prices
+        route_feed = {route: sum(f for f, r in zip(drawn_feed, drawn_routes) if r == route) for route in routes}
+        scale = np.array([feeds[r]/route_feed[r] if route_feed[r] > 0 else 0.0 for r in drawn_routes])
+    elif scale < 0:
         warnings.warn(f"Known operating plants of {name!r} already supply more than every output's base quantity; no "
                       "operating plants are added.")
         scale = 0.0
     capacities = capacities*scale
+    scale = float(np.max(scale))
     typical = float(np.median(capacities))
     K_operating = float(np.sum(capacities)) + _known_capacity(known, "operating")
+    # Operating capacity by route, known and drawn, to split the construction pool by
+    operating = dict.fromkeys(routes, 0.0)
+    for p in known:
+        if p["pool"] == "operating" and not _missing(p["capacity"]):
+            operating[_route_of(p, routes)] += float(p["capacity"])
+    for c, r in zip(capacities, drawn_routes):
+        operating[r] += float(c)
+    made = (known_supply + coproduct_quantities(
+        at, capacities, totals, np.array([[routes[r]["yields"][o] for o in outputs] for r in drawn_routes]),
+        np.tile([extraction[o] for o in outputs], (n_new, 1)), np.full((n_new, len(outputs)), np.inf), eta)[0].sum(axis=0))
     rows = []
     if scale > 0:
         capacities, totals, _ = _take_slots(log, slotted, capacities, totals, "minimum detail: a drawn operating plant's place")
-        rows = _plant_rows(name, "plant", "operating", capacities, totals)
-    given, slotted = _split([p for p in known if p["pool"] == "construction"])
-    capacity = _residual(known, "construction", growth*K_operating*params.plant_construction_time, name)
-    if capacity > 0 and scale > 0:
+        extra = {} if first is None else {"route": np.array(drawn_routes[len(slotted):], dtype=object)}
+        rows = _plant_rows(name, "plant", "operating", capacities, totals, **extra)
+    # Each route's construction pool: base growth x its operating capacity x plant_construction_time, less its own known
+    # plants under construction
+    for route in routes:
+        own = [p for p in known if _route_of(p, routes) == route]
+        given, slotted = _split([p for p in own if p["pool"] == "construction"])
+        capacity = _residual(own, "construction", growth*operating[route]*params.plant_construction_time, name)
+        if capacity <= 0 or scale <= 0:
+            continue
         n = max(1, int(round(capacity/typical)), len(slotted))
         caps = np.full(n, capacity/n)
         costs = _with_observed(log, name, "construction", np.full(n, frontier),
-                               [p["cost"] - input_cost for p in given + slotted if not _missing(p["cost"])]) + input_cost
+                               [p["cost"] - route_cost[route] for p in given + slotted if not _missing(p["cost"])])
+        costs = costs + route_cost[route]
         years = _years_in_pool(n, params.plant_construction_time, rng)
         _slot_costs(slotted, costs)
         _draw_costs(log, given, costs, rng, "minimum detail: a new plant's cost")
         caps, costs, extra = _take_slots(log, slotted, caps, costs, "minimum detail: a drawn construction plant's place",
                                          years_in_pool=years)
+        if route is not None:
+            extra["route"] = route
         rows += _plant_rows(name, "plant", "construction", caps, costs, **extra)
-    return rows, float(capex_intensity), float(conversion_p50)
+    return rows, float(capex_intensity), float(conversion_p50), dict(zip(outputs, made.tolist()))
 
 
-def _feed_from_outputs(log, plants, outputs, facts):
+def _price_from_child(name, children, stages, minimum, routes, outputs, price, growth, params):
+    """The price of a processing stage given at minimum detail with neither a base_price nor a typical conversion cost:
+    what a new plant of its child can pay for this input and still reach the steady-growth index (_steady_index). The
+    child is the first one given at minimum detail with a conversion_p50 and a capex_intensity; its plant follows its
+    first route that buys this input, with its other inputs and its outputs at their prices.
+
+    Args:
+        name (str): The stage.
+        children (list): Its child stages.
+        stages (dict): {stage name: its row of the stages table}.
+        minimum (dict): {stage name: its operating stage-summary row without a total capacity}.
+        routes (dict): {stage name: its routes (_routes)}.
+        outputs (list): Rows of the stage_outputs table.
+        price (dict): {market: price} of the markets priced so far.
+        growth (dict): {stage name: its starting demand growth}.
+        params (ModelParams): Model parameters.
+
+    Returns:
+        float: The price.
+
+    Raises:
+        ValueError: If no child can set it, or the child's outputs don't pay for its other costs and capital even with
+            this input free.
+    """
+    for child in children:
+        row = minimum.get(child)
+        if row is None or _missing(row["conversion_p50"]) or _missing(stages[child]["capex_intensity"]):
+            continue
+        spec = next(r for r in routes[child].values() if name in r["intensities"])
+        own = [r for r in outputs if r["stage"] == child]
+        args = dict(intensities=spec["intensities"], capex=float(stages[child]["capex_intensity"]))
+        if own:
+            plant = CoProductPlant(1.0, float(row["conversion_p50"]), yields=spec["yields"],
+                                   extraction_costs=_extraction_costs(own), **args)
+            paths = {o: np.full(params.plant_life, price[o]) for o in spec["yields"]}
+            value = sum(y*price[o] for o, y in spec["yields"].items())
+        else:
+            plant = SupplyPlant(1.0, float(row["conversion_p50"]), **args)
+            paths, value = np.full(params.plant_life, price[child]), price[child]
+        target = _steady_index(growth[child], params)
+
+        def gap(p):
+            inputs = {m: np.full(params.plant_life, p if m == name else price[m]) for m in spec["intensities"]}
+            npv, pv_capex = plant_npv(plant, paths, inputs, params)
+            return npv - target*pv_capex
+
+        if gap(0.0) <= 0:
+            raise ValueError(f"Stage {name!r}: a new plant of {child!r} can't pay its other costs and capital even with "
+                             f"{name!r} free, so no price for {name!r} can be worked out from it.")
+        return float(brentq(gap, 0.0, value/spec["intensities"][name]))
+    raise ValueError(f"Processing stage {name!r} is given at minimum detail with neither a base_price nor a "
+                     "conversion_p50, and no child given at minimum detail has a conversion_p50 and a capex_intensity "
+                     "to work its price out from.")
+
+
+def _feed_from_outputs(log, plants, outputs, facts, routes):
     """Known co-product plants without a feed capacity but with output capacities (Plant outputs) get the feed those
-    need: the largest output capacity / yield (the plant's own yield, else the stage's), logged as derived rather
+    need: the largest output capacity / yield (the plant's own yield, else its route's), logged as derived rather
     than observed.
 
     Args:
@@ -948,24 +1266,33 @@ def _feed_from_outputs(log, plants, outputs, facts):
         plants (list): The known plants' rows; changed in place.
         outputs (list): Rows of the stage_outputs table.
         facts (list): Rows of the plant_outputs table.
+        routes (dict): {stage: its routes (_routes)}.
     """
-    yields = {(r["stage"], r["output"]): r["yield"] for r in outputs}
     for plant in plants:
-        if not _missing(plant["capacity"]):
+        if not _missing(plant["capacity"]) or plant["stage"] not in {r["stage"] for r in outputs}:
             continue
-        needs = [r["capacity"]/_value(r["yield"], yields.get((r["stage"], r["output"])))
+        stage = routes[plant["stage"]]
+        own = stage[_route_of(plant, stage)]["yields"]
+        needs = [r["capacity"]/_value(r["yield"], own.get(r["output"]))
                  for r in facts if (r["stage"], r["plant_name"]) == (plant["stage"], plant["plant_name"])
-                 and not _missing(r["capacity"]) and _value(r["yield"], yields.get((r["stage"], r["output"]))) > 0]
+                 and not _missing(r["capacity"]) and _value(r["yield"], own.get(r["output"])) > 0]
         if needs:
             _fill(log, "plants", plant, "capacity", float(max(needs)), "derived",
                   "the feed its output capacities need (output capacity / yield)")
 
 
-def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rng, capacity_log_sd):
+def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rng, capacity_log_sd, route_rows,
+                  sector_rows):
     """Plant rows of every stage given at minimum detail (see fill_from_summaries), working down the chain.
 
     Each stage's base quantity and starting growth are worked out bottom-up: its sectors' first-year draws plus its
-    child stages' base quantities times their intensities, and their growth weighted by those flows. The stages'
+    child stages' base quantities times their intensities, and their growth weighted by those flows. A child with
+    routes buys an input of one route in proportion to that route's share of its base quantity: for a co-product
+    stage, its known operating plants' feed at capacity on their routes plus the routes' feeds that make what those
+    plants don't (_route_feeds), whose sum is its base quantity; otherwise the route's share of the stage's known
+    operating capacity (_route_shares). A route whose yields
+    are blank buys what its parent's known operating plants can supply, and gets its yields when its stage is filled
+    (_minimum_coproduct); a sector without a V0 then gets what its market makes, less its other demand. The stages'
     worked-out capex_intensity, and base_price where sectors draw from them, are written into ``stages`` in place,
     their ref_parent_price into their ``parents`` rows, and a processing stage's derived conversion_p50 into its
     ``minimum`` row; each is logged where the inputs left it blank.
@@ -980,6 +1307,8 @@ def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rn
         params (ModelParams): Model parameters.
         rng (numpy.random.Generator): The fill-in's random generator.
         capacity_log_sd (float): Spread of plant sizes (see generate_cost_curve).
+        route_rows (list): Rows of the route_outputs table; blank yields are written in place.
+        sector_rows (list): Rows of the demand_sectors table; blank V0s are written in place.
 
     Returns:
         tuple: (the new plant rows, {stage name: price} of the stages given a base_price or worked out).
@@ -999,23 +1328,92 @@ def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rn
     yields = {}
     for r in outputs:
         yields.setdefault(r["stage"], {})[r["output"]] = float(r["yield"])
+    inputs = [r for ps in parents.values() for r in ps.values()]
+    routes = {name: _routes(name, inputs, route_rows, yields.get(name)) for name in stages}
+    shares = {name: _route_shares(name, routes[name], plants) for name in stages}
+    # Routes whose yields are left blank: {stage: route}, and the operating capacity of the parent each one buys from
+    derive = {name: route for name in yields for route, r in routes[name].items()
+              if route is not None and any(np.isnan(v) for v in r["yields"].values())}
+    known_capacity = {}
+    for name, route in derive.items():
+        (parent, intensity), = routes[name][route]["intensities"].items()
+        known_capacity[name] = sum(float(p["capacity"]) for p in plants if p["stage"] == markets[parent]
+                                   and p["pool"] == "operating" and not _missing(p["capacity"]))/intensity
     order = _top_down(parents, markets)
-    sectors = {r["sector"]: r for r in _rows(model_input.demand_sectors)}
+    sectors = {r["sector"]: r for r in sector_rows}
     draws = _rows(model_input.sector_intensities)
     q0, growth, q0_market, growth_market = {}, {}, {}, {}
     for name in reversed(order):
         for market in [m for m, stage in markets.items() if stage == name]:
-            flows = [(float(parents[c][market]["intensity"])*q0[c], growth[c]) for c in parents if market in parents[c]]
-            flows += [(float(sectors[d["sector"]]["V0"])*float(d["I0"]), float(sectors[d["sector"]]["cagr"]))
+            flows = [(float(parents[c][market]["intensity"])*q0[c]*shares[c][_value(parents[c][market]["route"])],
+                      growth[c]) for c in parents if market in parents[c]]
+            flows += [(float(_value(sectors[d["sector"]]["V0"], 0.0))*float(d["I0"]), float(sectors[d["sector"]]["cagr"]))
                       for d in draws if d["stage"] == market]
             q0_market[market] = float(sum(f for f, _ in flows))
             growth_market[market] = float(sum(f*g for f, g in flows)/q0_market[market]) if q0_market[market] > 0 else 0.0
+        # A co-product stage with routes needs its known operating plants' feed, at capacity, plus the routes' feeds
+        # that make what those don't (_route_feeds)
+        if name in derive:
+            # The derived route buys its parent's operating capacity; the known plants on the other routes buy the feed
+            # they process at base prices, a plant without a cost at the stage's typical conversion cost plus its
+            # inputs, at their base prices or, for a parent without one, the price this stage can pay
+            # (_price_from_child)
+            wanted = sum(q0_market[o] for o in yields[name])
+            growth[name] = sum(q0_market[o]*growth_market[o] for o in yields[name])/wanted if wanted > 0 else 0.0
+            base = {**{s: r["base_price"] for s, r in stages.items()}, **{r["output"]: r["base_price"] for r in outputs}}
+            base = {m: float(v) for m, v in base.items() if not _missing(v)}
+            for m in parents[name]:
+                if m not in base:
+                    base[m] = _price_from_child(markets[m], [name], stages, minimum, routes, outputs, base, growth, params)
+            feeds = dict.fromkeys(routes[name], 0.0)
+            known = [p for p in plants if p["stage"] == name and p["pool"] == "operating" and not _missing(p["capacity"])
+                     and _route_of(p, routes[name]) != derive[name]]
+            if known:
+                outputs_of = list(yields[name])
+                own_yields, own_extraction, own_capacity = _output_facts(
+                    known, outputs_of, [routes[name][_route_of(p, routes[name])]["yields"] for p in known],
+                    _extraction_costs([r for r in outputs if r["stage"] == name]), facts)
+                conversion = float(_value(minimum[name]["conversion_p50"], 0.0)) if name in minimum else 0.0
+                costs = [float(p["cost"]) if not _missing(p["cost"]) else
+                         conversion + SupplyPlant(1.0, 0.0, intensities=routes[name][_route_of(p, routes[name])][
+                             "intensities"]).input_cost(base) for p in known]
+                processed = coproduct_quantities([base[o] for o in outputs_of], [p["capacity"] for p in known], costs,
+                                                 own_yields, own_extraction, own_capacity, float(stages[name]["eta"]))[1]
+                for p, f in zip(known, processed):
+                    feeds[_route_of(p, routes[name])] += float(f)
+            feeds[derive[name]] = known_capacity[name]
+            q0[name] = sum(feeds.values())
+            shares[name] = {route: f/q0[name] for route, f in feeds.items()} if q0[name] > 0 else shares[name]
+            continue
+        if name in yields and len(routes[name]) > 1:
+            outputs_of = list(yields[name])
+            known = [p for p in plants if p["stage"] == name and p["pool"] == "operating" and not _missing(p["capacity"])]
+            feeds = dict.fromkeys(routes[name], 0.0)
+            made = np.zeros(len(outputs_of))
+            if known:
+                own_yields, _, own_capacity = _output_facts(
+                    known, outputs_of, [routes[name][_route_of(p, routes[name])]["yields"] for p in known],
+                    dict.fromkeys(outputs_of, 0.0), facts)
+                capacity = np.array([float(p["capacity"]) for p in known])
+                made = np.minimum(own_yields*capacity[:, None], own_capacity).sum(axis=0)
+                for p in known:
+                    feeds[_route_of(p, routes[name])] += float(p["capacity"])
+            rest = _route_feeds(routes[name], outputs_of,
+                                {o: max(q0_market[o] - made[j], 0.0) for j, o in enumerate(outputs_of)})
+            feeds = {route: feeds[route] + rest[route] for route in feeds}
+            q0[name] = sum(feeds.values())
+            if q0[name] > 0:
+                shares[name] = {route: f/q0[name] for route, f in feeds.items()}
+            wanted = sum(q0_market[o] for o in yields[name])
+            growth[name] = sum(q0_market[o]*growth_market[o] for o in yields[name])/wanted if wanted > 0 else 0.0
+            continue
         # A co-product stage needs the feed of its most feed-hungry output
         binding = max(yields[name], key=lambda o: q0_market[o]/yields[name][o]) if name in yields else name
         q0[name] = q0_market[binding]/(yields[name][binding] if name in yields else 1.0)
         growth[name] = growth_market[binding]
 
     drawn_from = {d["stage"] for d in draws}
+    made = {}
     price = {name: float(r["base_price"]) for name, r in stages.items()
              if not _missing(r["base_price"]) and name not in yields}
     price.update({r["output"]: float(r["base_price"]) for r in outputs if not _missing(r["base_price"])})
@@ -1038,6 +1436,11 @@ def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rn
                                    params, rng, capacity_log_sd)
             record("stages", row, "capex_intensity", capex, "capex_price_ratio x the price")
             continue
+        if name not in yields and name not in price and _missing(minimum[name]["conversion_p50"]):
+            children = [c for c, ps in parents.items() if name in ps]
+            price[name] = _price_from_child(name, children, stages, minimum, routes, outputs, price, growth, params)
+            record("stages", row, "base_price", price[name],
+                   "what a new plant of its child can pay for it at the steady-growth index")
         quoted = {parent: _value(r["ref_parent_price"], price.get(parent)) for parent, r in parents[name].items()}
         unpriced = [parent for parent, p in quoted.items() if p is None]
         if unpriced:
@@ -1048,12 +1451,31 @@ def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rn
             if unpriced:
                 raise ValueError(f"Stage outputs: co-product stage {name!r} is given at minimum detail, so its outputs "
                                  f"{unpriced} need a base_price.")
-            new, capex, conversion = _minimum_coproduct(
-                log, name, float(row["eta"]), {parent: float(r["intensity"]) for parent, r in parents[name].items()},
-                yields[name], _extraction_costs([r for r in outputs if r["stage"] == name]),
+            spec = None
+            if name in derive:
+                route = derive[name]
+                (parent, intensity), = routes[name][route]["intensities"].items()
+                supplier = markets[parent]
+                feeders = [p for p in plants + rows if p["stage"] == supplier and p["pool"] == "operating"
+                           and not _missing(p["capacity"])]
+                caps = np.array([float(p["capacity"]) for p in feeders])
+                costs = np.array([float(_value(p["cost"], 0.0)) for p in feeders])
+                # Feeders without a cost yet run at their capacity
+                supply = (plant_quantities(price[parent], caps[costs > 0], costs[costs > 0], float(stages[supplier]["eta"])).sum()
+                          + caps[costs <= 0].sum())
+                spec = (route, float(supply)/intensity,
+                        {r["output"]: (r.get("yield_low", np.nan), r.get("yield_high", np.nan)) for r in route_rows
+                         if r["stage"] == name and r["route"] == route})
+            new, capex, conversion, made[name] = _minimum_coproduct(
+                log, name, float(row["eta"]), routes[name], shares[name],
+                _extraction_costs([r for r in outputs if r["stage"] == name]),
                 {o: q0_market[o] for o in yields[name]}, growth[name], quoted,
                 {o: price[o] for o in yields[name]}, _value(minimum[name]["conversion_p50"]), n, known, facts, params,
-                rng, capacity_log_sd, capex_intensity=_value(row["capex_intensity"]))
+                rng, capacity_log_sd, capex_intensity=_value(row["capex_intensity"]), derive=spec)
+            if spec is not None:
+                for r in route_rows:
+                    if r["stage"] == name and r["route"] == spec[0] and _missing(r["yield"]):
+                        r["yield"] = routes[name][spec[0]]["yields"][r["output"]]
             rows += new
             record("stage_summaries", minimum[name], "conversion_p50", conversion,
                    "break-even of a new plant at its outputs' prices (the price gap)")
@@ -1073,6 +1495,18 @@ def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rn
             record("stage_inputs", r, "ref_parent_price", quoted[parent], "the parent's price")
         if name in drawn_from:
             record("stages", row, "base_price", price[name], "break-even of a new plant at the typical conversion cost")
+    # Sectors without a V0: what their market makes at base prices, less its other demand
+    for sector in sector_rows:
+        if not _missing(sector["V0"]):
+            continue
+        own = [d for d in draws if d["sector"] == sector["sector"]]
+        market = own[0]["stage"] if len(own) == 1 else None
+        stage = markets.get(market)
+        if market is None or stage not in made:
+            raise ValueError(f"Demand sectors: {sector['sector']!r} has no V0, and only a sector buying one output of a "
+                             "stage with several outputs given at minimum detail can have it worked out.")
+        record("demand_sectors", sector, "V0", max(made[stage][market] - q0_market[market], 0.0)/float(own[0]["I0"]),
+               "what its market makes at base prices, less its other demand")
     return rows, price
 
 
@@ -1086,7 +1520,8 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
     (_costs_at_percentiles). Plants in timed pools get spread-out years_in_pool.
 
     An operating row without a total capacity gives its stage at minimum detail: a plant count, and for a processing
-    stage its typical conversion cost (conversion_p50); the mining stage's price is its base_price. Such stages are
+    stage its typical conversion cost (conversion_p50), or its base_price to work that out from, or neither, when its
+    child sets its price (_price_from_child); the mining stage's price is its base_price. Such stages are
     worked out down the chain (_fill_minimum): price, capex intensity, operating plants scaled so supply at the price
     meets the stage's base quantity, and pipeline pools sized by growth (_minimum_mines, _minimum_processing),
     keeping known plants and the pools other rows fill.
@@ -1114,11 +1549,15 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
     """
     rng = np.random.default_rng(seed)
     log = _rows(model_input.fill_log)
+    route_rows = _rows(model_input.route_outputs)
+    sector_rows = _rows(model_input.demand_sectors)
     stages = {row["stage"]: row for row in _rows(model_input.stages)}
     inputs = _rows(model_input.stage_inputs)
     outputs = _rows(model_input.stage_outputs)
     plants = _rows(model_input.plants)
-    _feed_from_outputs(log, plants, outputs, _rows(model_input.plant_outputs))
+    routes = {name: _routes(name, inputs, route_rows,
+                            {r["output"]: float(r["yield"]) for r in outputs if r["stage"] == name}) for name in stages}
+    _feed_from_outputs(log, plants, outputs, _rows(model_input.plant_outputs), routes)
     for name in dict.fromkeys(r["stage"] for r in outputs):
         rows = [r for r in outputs if r["stage"] == name]
         for row in rows:
@@ -1126,6 +1565,9 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
                 _fill(log, "stage_outputs", row, "extraction_cost", _extraction_costs(rows)[row["output"]], "default",
                       "extraction_cost_fraction x base_price")
     plants = _leave_out(log, plants, stages)
+    # A plant left out takes its per-output facts with it
+    kept = {(p["stage"], p["plant_name"]) for p in plants}
+    facts = [r for r in _rows(model_input.plant_outputs) if (r["stage"], r["plant_name"]) in kept]
     summaries = _rows(model_input.stage_summaries)
     minimum = {r["stage"]: r for r in summaries if r["pool"] == "operating" and _missing(r["total_capacity"])}
     residence = {"developing": params.feasibility_time, "opening": params.construction_time,
@@ -1160,9 +1602,9 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
     prices = {name: float(r["base_price"]) for name, r in stages.items() if not _missing(r["base_price"])}
     if minimum:
         new, prices = _fill_minimum(log, model_input, stages, _parents(stages, inputs), minimum, plants + drawn, params,
-                                    rng, capacity_log_sd)
+                                    rng, capacity_log_sd, route_rows, sector_rows)
         drawn += new
-    _complete_from_operating(log, plants, plants + drawn, stages, prices, rng)
+    _complete_from_operating(log, plants, plants + drawn, stages, prices, rng, routes)
     _spread_years(log, plants, residence, rng)
     return ModelInput(**{**{f.name: getattr(model_input, f.name) for f in fields(ModelInput)},
                          "plants": _table(plants + drawn, "plants"),
@@ -1170,13 +1612,17 @@ def fill_from_summaries(model_input, params, seed=None, capacity_log_sd=0.5):
                          "stage_inputs": _table(inputs, "stage_inputs"),
                          "stage_summaries": _table(summaries, "stage_summaries"),
                          "stage_outputs": _table(outputs, "stage_outputs"),
+                         "route_outputs": _table(route_rows, "route_outputs"),
+                         "plant_outputs": _table(facts, "plant_outputs"),
+                         "demand_sectors": _table(sector_rows, "demand_sectors"),
                          "fill_log": _table(log, "fill_log")})
 
 
-def _complete_from_operating(log, known, plants, stages, prices, rng):
+def _complete_from_operating(log, known, plants, stages, prices, rng, routes):
     """Known plants still without a capacity or cost once the pools are filled (in pools that are never filled, such
     as proposed, idle or closed, or in pools their known plants already fill) take them from their stage's
-    operating plants, known and drawn: a capacity drawn from theirs, and a cost drawn from theirs, except
+    operating plants on the same route (any route when that one has none), known and drawn: a capacity drawn from
+    theirs, and a cost drawn from theirs, except
     - a processing project not yet producing (proposed or construction): their median cost, a typical new plant's;
     - an idle plant: idle_cost_margin above its restart point at the stage's price, price / MIN_PRICE_FACTOR (the
       operating plants' median cost stands in for a stage without a price), so it stays idle until the price rises.
@@ -1188,6 +1634,7 @@ def _complete_from_operating(log, known, plants, stages, prices, rng):
         stages (dict): {stage name: its row of the stages table}.
         prices (dict): {stage name: price} of the stages that have one.
         rng (numpy.random.Generator): The fill-in's random generator.
+        routes (dict): {stage: its routes (_routes)}.
 
     Raises:
         ValueError: If an incomplete plant's stage has no complete operating plants.
@@ -1197,6 +1644,9 @@ def _complete_from_operating(log, known, plants, stages, prices, rng):
             continue
         operating = [p for p in plants if p["stage"] == plant["stage"] and p["pool"] == "operating"
                      and p.get("kind", "plant") != "waste" and not _missing(p["capacity"]) and not _missing(p["cost"])]
+        stage = routes[plant["stage"]]
+        same = [p for p in operating if _route_of(p, stage) == _route_of(plant, stage)]
+        operating = same or operating
         if not operating:
             raise ValueError(f"Plant {plant['plant_name']!r} of {plant['stage']!r} lacks a capacity or cost, and its stage "
                              "has no operating plants to take them from.")
@@ -1253,8 +1703,9 @@ def _unit(text):
 def validate_inputs(model_input):
     """Check that ModelInput tables describe a chain that can be built.
 
-    Checks: the stages and their stage inputs form one chain with a single root and no loop of parents, a
-    mining stage, if any, at the root, each parent listed once per stage with an intensity of 0 or more, and
+    Checks: the stages and their stage inputs form one connected chain with at least one root and no loop of
+    parents, mining stages only at roots, each parent listed once per stage with an intensity of 0 or more, routes
+    given on every input row of a stage or on none, with route outputs and plant routes naming real routes, and
     every stage has a positive eta; plants and stage summaries name real stages, pools and kinds, with positive costs (a stage
     summary given at minimum detail needs only a plant count, and a typical conversion cost for processing),
     non-negative capacities (positive except for waste streams), positive mine grades, and non-negative
@@ -1312,7 +1763,7 @@ def validate_inputs(model_input):
             raise ValueError(f"{_cell('stage_inputs', i, 'parent')}: {row['stage']!r} already lists {row['parent']!r}.")
         listed.add((row["stage"], row["parent"]))
         if names[row["stage"]]["type"] == "mining":
-            raise ValueError(f"{_cell('stage_inputs', i, 'stage')}: mining stage {row['stage']!r} must be the root.")
+            raise ValueError(f"{_cell('stage_inputs', i, 'stage')}: mining stage {row['stage']!r} must be a root.")
         if _missing(row["intensity"]) or row["intensity"] < 0:
             raise ValueError(f"{_cell('stage_inputs', i, 'intensity')}: must be given and not negative.")
         if not _missing(row["intensity_unit"]):
@@ -1320,12 +1771,27 @@ def validate_inputs(model_input):
             if _unit(row["intensity_unit"]) != _unit(expected):
                 raise ValueError(f"{_cell('stage_inputs', i, 'intensity_unit')}: {row['intensity_unit']!r} should read {expected!r}.")
     parents = _parents(names, inputs)
-    roots = [name for name, ps in parents.items() if not ps]
-    if len(roots) != 1:
-        raise ValueError(f"Stages: the chain needs exactly one root stage (no row in Stage inputs); found {roots}.")
+    if not any(not ps for ps in parents.values()):
+        raise ValueError("Stages: the chain needs a root stage (one with no row in Stage inputs).")
     looped = [name for name in names if name not in _top_down(parents, markets)]
     if looped:
         raise ValueError(f"Stage inputs: the parents of {looped} form a loop.")
+    reached, stack = set(), [next(iter(names))]
+    while stack:
+        name = stack.pop()
+        if name not in reached:
+            reached.add(name)
+            stack += [markets[p] for p in parents[name]] + [c for c, ps in parents.items()
+                                                            if any(markets[p] == name for p in ps)]
+    if len(reached) < len(names):
+        raise ValueError(f"Stage inputs: stages {[n for n in names if n not in reached]} are not linked to "
+                         f"{next(iter(names))!r}; the stages must form one chain.")
+    routes = {}
+    for name in names:
+        own = [r["route"] for r in inputs if r["stage"] == name]
+        if any(_missing(r) for r in own) and not all(_missing(r) for r in own):
+            raise ValueError(f"Stage inputs: give a route on every row of {name!r} or on none.")
+        routes[name] = set() if all(_missing(r) for r in own) else set(own)
 
     for sheet, rows in (("plants", plants), ("stage_summaries", _rows(model_input.stage_summaries))):
         for i, row in enumerate(rows):
@@ -1399,6 +1865,10 @@ def validate_inputs(model_input):
         if row["output"] in drawn and _missing(row["base_price"]):
             raise ValueError(f"{_cell('stage_outputs', i, 'base_price')}: sectors draw from {row['output']!r}, so it "
                              "needs a base_price.")
+    for i, row in enumerate(plants):
+        if not _missing(row.get("route")) and row["route"] not in routes[row["stage"]]:
+            raise ValueError(f"{_cell('plants', i, 'route', plants)}: {row['route']!r} is not a route of "
+                             f"{row['stage']!r} (Stage inputs).")
     by_plant = {(p["stage"], p["plant_name"]): p for p in plants}
     stage_outputs = {}
     for row in outputs:
@@ -1412,6 +1882,15 @@ def validate_inputs(model_input):
         for column in ("capacity", "extraction_cost", "yield"):
             if not _missing(row[column]) and row[column] < 0:
                 raise ValueError(f"{_cell('plant_outputs', i, column)}: must not be negative.")
+    for i, row in enumerate(_rows(model_input.route_outputs)):
+        if row["route"] not in routes.get(row["stage"], set()):
+            raise ValueError(f"{_cell('route_outputs', i, 'route')}: {row['route']!r} is not a route of "
+                             f"{row['stage']!r} (Stage inputs).")
+        if row["output"] not in stage_outputs.get(row["stage"], []):
+            raise ValueError(f"{_cell('route_outputs', i, 'output')}: {row['output']!r} is not an output of {row['stage']!r}.")
+        if _missing(row["yield"]) or row["yield"] < 0:
+            raise ValueError(f"{_cell('route_outputs', i, 'yield')}: must be given (or worked out by the fill-in) and "
+                             "not negative.")
     for i, row in enumerate(stages):
         name = row["stage"]
         if name in drawn and _missing(row["base_price"]):
@@ -1432,12 +1911,15 @@ def validate_inputs(model_input):
     for i, row in enumerate(_rows(model_input.parameters)):
         if row["name"] not in kinds:
             raise ValueError(f"{_cell('parameters', i, 'name')}: {row['name']!r} is not a ModelParams field.")
-        if kinds[row["name"]] is int and not _missing(row["value"]) and float(row["value"]) != int(float(row["value"])):
+        if kinds[row["name"]] is int and not _missing(row["value"]) and _cast(row["value"], float) != int(_cast(row["value"], float)):
             raise ValueError(f"{_cell('parameters', i, 'value')}: {row['name']} must be a whole number, got {row['value']!r}.")
 
 
 def _cast(value, kind):
-    """A parameters-table value as the ModelParams field's type."""
+    """A parameters-table value as the ModelParams field's type. A workbook can turn a numeric 0 or 1 into the text
+    False or True (the column mixes types), so those are read as 0 and 1."""
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        value = value.strip().lower() == "true"
     if kind is bool:
         return value.strip().lower() in ("true", "1", "yes") if isinstance(value, str) else bool(value)
     if kind is int:
@@ -1465,7 +1947,8 @@ def chain_from_inputs(model_input, params=None, **changes):
     Mining stages get a SupplyCurve of their operating mines; processing stages a SupplyCurve2D of
     their operating plants quoted at the ref_parent_price of each parent (a SupplyCurve for a root), and
     co-product stages (with Stage outputs rows) a CoProductCurve of CoProductPlants, with their Plant outputs.
-    Plants in other pools keep their total cost at those prices, converted to conversion cost. Each
+    On a stage with routes each plant buys its route's inputs, with its route's yields (Route outputs). Plants in
+    other pools keep their total cost at those prices, converted to conversion cost. Each
     sector draws from the stages in its sector_intensities rows; each stage's CompositeDemand lists its
     child stages and the sectors drawing from it. A stage with several parents is built once and listed
     by each of them.
@@ -1497,6 +1980,8 @@ def chain_from_inputs(model_input, params=None, **changes):
     facts = {}
     for row in _rows(model_input.plant_outputs):
         facts.setdefault((row["stage"], row["plant_name"]), []).append(row)
+    inputs = _rows(model_input.stage_inputs)
+    route_rows = _rows(model_input.route_outputs)
 
     rates = {}
     for row in _rows(model_input.recycling_technologies):
@@ -1529,10 +2014,16 @@ def chain_from_inputs(model_input, params=None, **changes):
 
         pools = {}
         mining = row["type"] == "mining"
-        intensities = {parent: float(r["intensity"]) for parent, r in parents[name].items()}
+        routes = _routes(name, inputs, route_rows, yields.get(name))
+        several = None not in routes
+        intensities = routes[next(iter(routes))]["intensities"]
         refs = {parent: float(_value(r["ref_parent_price"], 0.0)) for parent, r in parents[name].items()}
-        input_cost = sum(intensities[parent]*refs[parent] for parent in intensities)
         for p in (p for p in plants if p["stage"] == name):
+            route = _route_of(p, routes)
+            own_intensities = routes[route]["intensities"]
+            input_cost = sum(I*refs[parent] for parent, I in own_intensities.items())
+            # Operating plants without routes take the curve's intensities, the others their route's
+            given = dict(own_intensities) if several or p["pool"] != "operating" else None
             if mining:
                 plant = Mine(capacity=p["capacity"], cost=p["cost"], grade=p["grade"],
                              reserves=_value(p["reserves"]), capex=_value(p["capex"]),
@@ -1547,20 +2038,20 @@ def chain_from_inputs(model_input, params=None, **changes):
                 own_yields = {r["output"]: float(r["yield"]) for r in rows if not _missing(r["yield"])}
                 plant = CoProductPlant(
                     p["capacity"], p["cost"] - (input_cost if p["pool"] != "operating" else 0.0),
-                    yields={**yields[name], **own_yields},
+                    yields={**routes[route]["yields"], **own_yields},
                     extraction_costs={**extraction[name], **{r["output"]: float(r["extraction_cost"]) for r in rows
                                                              if not _missing(r["extraction_cost"])}},
                     output_capacities={r["output"]: float(r["capacity"]) for r in rows if not _missing(r["capacity"])},
-                    intensities=dict(intensities) if p["pool"] != "operating" else None, capex=_value(p["capex"]),
-                    years_in_pool=int(p["years_in_pool"]), synthetic=bool(p["synthetic"]), name=_value(p["plant_name"]))
+                    intensities=given, capex=_value(p["capex"]), years_in_pool=int(p["years_in_pool"]),
+                    synthetic=bool(p["synthetic"]), name=_value(p["plant_name"]), route=route)
             elif p["pool"] == "operating":
-                plant = SupplyPlant(p["capacity"], p["cost"], capex=_value(p["capex"]),
+                plant = SupplyPlant(p["capacity"], p["cost"], intensities=given, capex=_value(p["capex"]),
                                     years_in_pool=int(p["years_in_pool"]), synthetic=bool(p["synthetic"]),
-                                    name=_value(p["plant_name"]))
+                                    name=_value(p["plant_name"]), route=route)
             else:
-                plant = SupplyPlant(p["capacity"], p["cost"] - input_cost, intensities=dict(intensities),
+                plant = SupplyPlant(p["capacity"], p["cost"] - input_cost, intensities=given,
                                     capex=_value(p["capex"]), years_in_pool=int(p["years_in_pool"]),
-                                    synthetic=bool(p["synthetic"]), name=_value(p["plant_name"]))
+                                    synthetic=bool(p["synthetic"]), name=_value(p["plant_name"]), route=route)
             pools.setdefault(p["pool"], []).append(plant)
 
         operating = pools.pop("operating", [])
@@ -1570,17 +2061,17 @@ def chain_from_inputs(model_input, params=None, **changes):
                                       capex_intensity=_value(row["capex_intensity"]), pools=pools)
         else:
             if name in yields:
-                supply = CoProductCurve(operating, yields[name], extraction[name], intensities, refs, eta=eta)
+                supply = CoProductCurve(operating, yields[name], extraction[name], intensities, refs, eta=eta,
+                                        routes=routes if several else None)
             elif intensities:
-                supply = SupplyCurve2D(operating, intensities, refs, eta=eta)
+                supply = SupplyCurve2D(operating, intensities, refs, eta=eta, routes=routes if several else None)
             else:
                 supply = SupplyCurve(operating, eta=eta)
             built[name] = ProcessingStage(supply, demand, name=name, capex_intensity=float(row["capex_intensity"]),
                                           pools=pools)
         return built[name]
 
-    root = next(name for name, ps in parents.items() if not ps)
-    return SupplyChain([build(root)], params=params)
+    return SupplyChain([build(name) for name, ps in parents.items() if not ps], params=params)
 
 
 # ---------------------------------------------------------------------------
@@ -1642,7 +2133,7 @@ def _write_tables(path, tables):
             rows = plants["stage"] == stage
             frame({column: plants[column][rows] for column in plants}, PLANT_SHEET_COLUMNS[kind]).to_excel(
                 writer, sheet_name=name, index=False)
-        for table in ("plant_outputs", "stage_summaries", "demand_sectors", "sector_intensities",
+        for table in ("plant_outputs", "route_outputs", "stage_summaries", "demand_sectors", "sector_intensities",
                       "recycling_technologies", "parameters", "fill_log"):
             frame(tables[table], SHEETS[table]).to_excel(writer, sheet_name=TITLES[table][0], index=False)
 
@@ -1701,7 +2192,7 @@ def _rows_from_frame(frame, title, sheet, columns, defaulted):
     return rows
 
 
-def load_inputs(path, params=None, seed=None):
+def load_inputs(path, params=None, seed=None, fill=True):
     """Read an input workbook into ModelInput tables, fill the pools that Stage summaries describes
     (fill_from_summaries), and validate the result (validate_inputs).
 
@@ -1715,6 +2206,9 @@ def load_inputs(path, params=None, seed=None):
         params (ModelParams, optional): Parameters for the stage-summary fill. Defaults to the workbook's
             Parameters sheet.
         seed (int, optional): Seed of the stage-summary fill. Defaults to None.
+        fill (bool, optional): Fill and validate the tables. False returns them as read (blank cells at their
+            column defaults, logged), e.g. to change some before filling them with fill_from_summaries. Defaults
+            to True.
 
     Returns:
         ModelInput: The inputs.
@@ -1750,6 +2244,8 @@ def load_inputs(path, params=None, seed=None):
         _fill(log, sheet, row, column, row[column], "default", "the column's default (Definitions)")
     tables["fill_log"] = _table(log, "fill_log")
     model_input = ModelInput(plants=_table(plants, "plants"), **tables)
+    if not fill:
+        return model_input
     params = params if params is not None else params_from_inputs(model_input)
     model_input = fill_from_summaries(model_input, params, seed=seed)
     validate_inputs(model_input)

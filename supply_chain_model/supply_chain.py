@@ -470,6 +470,8 @@ class SupplyChain:
                         if coproduct:
                             # One row per output: its market and capacity; cost stays per tonne of feed
                             row.update(market=market, capacity=plant.output_capacity()[market])
+                        if getattr(plant, "route", None) is not None:
+                            row["route"] = plant.route
                         self.records.append(row)
 
 

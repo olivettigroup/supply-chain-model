@@ -16,7 +16,7 @@ class SupplyPlant:
     _uid_counter = itertools.count()
 
     def __init__(self, capacity, cost, intensities=None, capex=None, years_in_pool=0, synthetic=False, uid=None,
-                 name=None):
+                 name=None, route=None):
         """Generic type for a plant that produces a material.
 
         The plant's primitive cost is its conversion cost, the non-material cost per unit of output.
@@ -39,9 +39,12 @@ class SupplyPlant:
             uid (int, optional): Stable identifier, kept for the plant's whole life so it can be tracked
                 across years in the chain's records. Defaults to the next value of the shared counter.
             name (str, optional): Label from the input data, kept in the records. Defaults to None.
+            route (str, optional): The route the plant follows, for a stage with several (its supply curve's
+                routes). Defaults to None.
         """
         self.uid = next(SupplyPlant._uid_counter) if uid is None else uid
         self.name = name
+        self.route = route
         self.capacity = capacity
         self.intensities = intensities
         self.conversion_cost = cost
@@ -82,7 +85,7 @@ class SupplyPlant:
 
 class CoProductPlant(SupplyPlant):
     def __init__(self, capacity, cost, yields=None, extraction_costs=None, output_capacities=None, intensities=None,
-                 capex=None, years_in_pool=0, synthetic=False, uid=None, name=None):
+                 capex=None, years_in_pool=0, synthetic=False, uid=None, name=None, route=None):
         """A processing plant that turns one feed into several separately sold outputs (co-products). It is one
         physical facility: one capacity, one capex, one pool history.
 
@@ -109,9 +112,10 @@ class CoProductPlant(SupplyPlant):
             synthetic (bool, optional): True for plants the model or the data generator created. Defaults to False.
             uid (int, optional): Stable identifier. Defaults to the next value of the shared counter.
             name (str, optional): Label from the input data, kept in the records. Defaults to None.
+            route (str, optional): The route the plant follows (SupplyPlant). Defaults to None.
         """
         super().__init__(capacity, cost, intensities=intensities, capex=capex, years_in_pool=years_in_pool,
-                         synthetic=synthetic, uid=uid, name=name)
+                         synthetic=synthetic, uid=uid, name=name, route=route)
         self.yields = None if yields is None else dict(yields)
         self.extraction_costs = None if extraction_costs is None else dict(extraction_costs)
         self.output_capacities = dict(output_capacities or {})
@@ -1152,17 +1156,18 @@ class ProcessingStage(SupplyChainStage):
         """Expansion: start building new capacity when a new plant at the technology frontier, or (with
         build_proposed) a known proposed project, has a positive NPV.
 
-        The template plant has the frontier conversion cost, the median capacity of last year's regular
-        (non-waste) operating plants, the stage's intensities (and yields) and capex = capex_intensity * capacity.
+        A template plant has the frontier conversion cost, the median capacity of last year's regular
+        (non-waste) operating plants, the stage's intensities (and yields) and capex = capex_intensity * capacity;
+        a stage with several routes has one template per route, with that route's intensities (and yields).
         A proposed project is valued on its own capacity, conversion cost and capex (capex_intensity * capacity if
         it has none). Of the candidates with a positive NPV (plant_npv):
             PI     = NPV / PV(capex)        (profitability index)
             budget = min(max_expansion_share, expansion_speed * highest PI) * last year's operating capacity
         (waste streams count in the operating capacity, recycled supply doesn't). Without eligible proposals the
-        template takes the whole budget: budget / template capacity plants, rounded to the nearest whole plant.
-        With them, the candidates take the budget in order of PI (a proposal first on a tie, then by uid): a
-        proposal moves to construction, the same plant, if its capacity fits in what is left, and is skipped
-        otherwise; the template takes as many whole plants as fit (rounded down). New template plants are
+        template with the highest PI takes the whole budget: budget / template capacity plants, rounded to the
+        nearest whole plant. With them, the candidates take the budget in order of PI (a proposal first on a tie,
+        then by uid): a proposal moves to construction, the same plant, if its capacity fits in what is left, and
+        is skipped otherwise; a template takes as many whole plants as fit (rounded down). New template plants are
         synthetic and get a (year, "construction") entry in their pool_history.
 
         Args:
@@ -1176,10 +1181,10 @@ class ProcessingStage(SupplyChainStage):
             return
 
         capacity = float(np.median(last_regular))
-        intensities = getattr(self.supply, "intensities", {})
-        template = self._new_plant(capacity, intensities)
+        templates = [self._new_plant(capacity, route) for route in getattr(self.supply, "routes", {None: None})]
         prices = self.from_markets({m: self.price_path_fn(ctx, m, params.plant_life) for m in self.markets})
-        parent_prices = {name: self.price_path_fn(ctx, name, params.plant_life) for name in intensities}
+        parent_prices = {name: self.price_path_fn(ctx, name, params.plant_life)
+                         for name in getattr(self.supply, "parent_names", [])}
 
         def index(plant):
             npv, pv_capex = plant_npv(plant, prices, parent_prices, params)
@@ -1193,26 +1198,30 @@ class ProcessingStage(SupplyChainStage):
                 npv, pi = index(plant)
                 if npv > 0:
                     proposals.append((pi, plant))
-        npv, pi = index(template)
-        candidates = proposals + ([(pi, template)] if npv > 0 else [])
+        built = []
+        for template in templates:
+            npv, pi = index(template)
+            if npv > 0:
+                built.append((pi, template))
+        candidates = proposals + built
         if not candidates:
             return
         budget = min(params.max_expansion_share, params.expansion_speed*max(c[0] for c in candidates))*last_operating
 
-        def build(n):
+        def build(n, route):
             for _ in range(n):
-                plant = self._new_plant(capacity, intensities)
+                plant = self._new_plant(capacity, route)
                 plant.pool_history.append((ctx.year, "construction"))
                 self.pools["construction"].append(plant)
 
         if not proposals:
-            build(int(np.floor(budget/capacity + 0.5)))
+            build(int(np.floor(budget/capacity + 0.5)), max(built, key=lambda c: c[0])[1].route)
             return
         chosen = []
-        for _, plant in sorted(candidates, key=lambda c: (-c[0], c[1] is template, c[1].uid)):
-            if plant is template:
+        for _, plant in sorted(candidates, key=lambda c: (-c[0], c[1] in templates, c[1].uid)):
+            if plant in templates:
                 n = int(budget//capacity)
-                build(n)
+                build(n, plant.route)
                 budget -= n*capacity
             elif plant.capacity <= budget:
                 chosen.append(plant)
@@ -1220,12 +1229,15 @@ class ProcessingStage(SupplyChainStage):
         self.pipeline.move(self.pools, "proposed", "construction", lambda plants, _: [p for p in plants if p in chosen],
                            ctx, moved)
 
-    def _new_plant(self, capacity, intensities):
-        """A plant built now: at the technology frontier, with the stage's intensities (and yields, for a co-product
-        stage) and capex = capex_intensity * capacity."""
+    def _new_plant(self, capacity, route):
+        """A plant built now on one of the stage's routes (None for a stage without routes): at the technology
+        frontier, with the route's intensities (and yields, for a co-product stage, the stage's where the route
+        gives none) and capex = capex_intensity * capacity."""
+        spec = getattr(self.supply, "routes", {}).get(route, {})
+        intensities = dict(spec.get("intensities", {}))
         if isinstance(self.supply, CoProductCurve):
-            return CoProductPlant(capacity, self.frontier_cost, yields=dict(self.supply.yields),
-                                  extraction_costs=dict(self.supply.extraction), intensities=dict(intensities),
-                                  capex=self.capex_intensity*capacity, synthetic=True)
-        return SupplyPlant(capacity, self.frontier_cost, intensities=dict(intensities),
-                           capex=self.capex_intensity*capacity, synthetic=True)
+            return CoProductPlant(capacity, self.frontier_cost, yields={**self.supply.yields, **spec.get("yields", {})},
+                                  extraction_costs=dict(self.supply.extraction), intensities=intensities,
+                                  capex=self.capex_intensity*capacity, synthetic=True, route=route)
+        return SupplyPlant(capacity, self.frontier_cost, intensities=intensities,
+                           capex=self.capex_intensity*capacity, synthetic=True, route=route)
