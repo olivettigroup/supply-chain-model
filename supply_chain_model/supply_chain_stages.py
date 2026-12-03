@@ -1,6 +1,8 @@
+import copy
 import itertools
 
 import numpy as np
+from scipy.optimize import least_squares
 
 from .utils import (
     MIN_PRICE_FACTOR, CoProductCurve, Sector, SupplyCurve2D, cheapest_covering, coproduct_feed_value,
@@ -1052,6 +1054,10 @@ class ProcessingStage(SupplyChainStage):
         self.price_path_fn = price_path_fn
         # Conversion cost of a plant built now; set from the starting plants in set_params
         self.frontier_cost = None
+        # The starting regular plants' conversion costs, to spread new plants' costs over (new_plant_spread)
+        self.starting_costs = None
+        # Production on each market in each year so far, {market: quantity} per year (plant_opening "forecast")
+        self.sold = []
 
     def set_params(self, params):
         """Give the stage its model parameters, and set the starting technology frontier: the
@@ -1063,6 +1069,7 @@ class ProcessingStage(SupplyChainStage):
         super().set_params(params)
         regular = [plant.conversion_cost for plant in self.pools["operating"] if is_regular(plant)]
         self.frontier_cost = float(np.percentile(regular, params.expansion_cost_percentile)) if regular else None
+        self.starting_costs = np.array(regular) if regular else None
 
     def add_plants(self, new_plants):
         """Add plants straight into production, with costs quoted at the stage's current upstream prices.
@@ -1117,9 +1124,12 @@ class ProcessingStage(SupplyChainStage):
         params = self.params
         pool_ctx = PoolContext(self, ctx)
         moved = set()
-        # Last year's pools, before any move: expansion is measured against them
-        last_operating = sum(plant.capacity for plant in self.pools["operating"] if not isinstance(plant, RecycledSupply))
-        last_regular = [plant.capacity for plant in self.pools["operating"] if is_regular(plant)]
+        # Last year's pools, before any move, by route: each route's expansion is measured against its own
+        routes = list(getattr(self.supply, "routes", {None: None}))
+        on = lambda plant, route: route is None or getattr(plant, "route", None) == route
+        last_operating = {r: sum(p.capacity for p in self.pools["operating"] if not isinstance(p, RecycledSupply)
+                                 and on(p, r)) for r in routes}
+        last_regular = {r: [p.capacity for p in self.pools["operating"] if is_regular(p) and on(p, r)] for r in routes}
 
         self.pipeline.age(self.pools, moved)
         self.pipeline.move(self.pools, "idle", "operating", back_above_switch_off, pool_ctx, moved)
@@ -1154,34 +1164,34 @@ class ProcessingStage(SupplyChainStage):
 
     def _expand(self, ctx, last_operating, last_regular, moved):
         """Expansion: start building new capacity when a new plant at the technology frontier, or (with
-        build_proposed) a known proposed project, has a positive NPV.
+        build_proposed) a known proposed project, has a positive NPV. A stage with several routes expands each route
+        on its own, as below with the route's own plants and proposals; a stage without routes is one route.
 
-        A template plant has the frontier conversion cost, the median capacity of last year's regular
-        (non-waste) operating plants, the stage's intensities (and yields) and capex = capex_intensity * capacity;
-        a stage with several routes has one template per route, with that route's intensities (and yields).
-        A proposed project is valued on its own capacity, conversion cost and capex (capex_intensity * capacity if
-        it has none). Of the candidates with a positive NPV (plant_npv):
+        A route's template plant has the frontier conversion cost, the median capacity of the route's regular
+        (non-waste) operating plants last year, the route's intensities (and yields) and capex = capex_intensity *
+        capacity. A proposed project is valued on its own capacity, conversion cost and capex (capex_intensity *
+        capacity if it has none). Of the route's candidates with a positive NPV (plant_npv):
             PI     = NPV / PV(capex)        (profitability index)
-            budget = min(max_expansion_share, expansion_speed * highest PI) * last year's operating capacity
+            budget = min(max_expansion_share, expansion_speed * highest PI) * the route's operating capacity last year
         (waste streams count in the operating capacity, recycled supply doesn't). Without eligible proposals the
-        template with the highest PI takes the whole budget: budget / template capacity plants, rounded to the
-        nearest whole plant. With them, the candidates take the budget in order of PI (a proposal first on a tie,
-        then by uid): a proposal moves to construction, the same plant, if its capacity fits in what is left, and
-        is skipped otherwise; a template takes as many whole plants as fit (rounded down). New template plants are
-        synthetic and get a (year, "construction") entry in their pool_history.
+        template takes the whole budget: budget / template capacity plants, rounded to the nearest whole plant. With
+        them, the candidates take the budget in order of PI (a proposal first on a tie, then by uid): a proposal
+        moves to construction, the same plant, if its capacity fits in what is left, and is skipped otherwise; the
+        template takes as many whole plants as fit (rounded down). A route without operating plants last year doesn't
+        expand. New template plants are synthetic and get a (year, "construction") entry in their pool_history.
 
         Args:
             ctx (PoolContext): Context of this stage.
-            last_operating (float): Operating capacity during last year's solve, without recycled supply.
-            last_regular (list): Capacities of last year's regular operating plants.
+            last_operating (dict): {route: its operating capacity during last year's solve, without recycled supply}.
+            last_regular (dict): {route: capacities of its regular operating plants last year}.
             moved (set): uids of plants that moved earlier in this step; updated in place.
         """
         params = self.params
-        if self.frontier_cost is None or not last_regular or last_operating <= 0:
+        if params.plant_opening == "forecast":
+            self._open_by_forecast(ctx, last_operating, last_regular, moved)
             return
-
-        capacity = float(np.median(last_regular))
-        templates = [self._new_plant(capacity, route) for route in getattr(self.supply, "routes", {None: None})]
+        if self.frontier_cost is None:
+            return
         prices = self.from_markets({m: self.price_path_fn(ctx, m, params.plant_life) for m in self.markets})
         parent_prices = {name: self.price_path_fn(ctx, name, params.plant_life)
                          for name in getattr(self.supply, "parent_names", [])}
@@ -1190,54 +1200,157 @@ class ProcessingStage(SupplyChainStage):
             npv, pv_capex = plant_npv(plant, prices, parent_prices, params)
             return npv, npv/pv_capex if pv_capex > 0 else np.inf
 
-        proposals = []
-        if params.build_proposed:
-            for plant in self.pools["proposed"]:
-                if plant.capex is None:
-                    plant.capex = self.capex_intensity*plant.capacity
-                npv, pi = index(plant)
-                if npv > 0:
-                    proposals.append((pi, plant))
-        built = []
-        for template in templates:
-            npv, pi = index(template)
-            if npv > 0:
-                built.append((pi, template))
-        candidates = proposals + built
-        if not candidates:
-            return
-        budget = min(params.max_expansion_share, params.expansion_speed*max(c[0] for c in candidates))*last_operating
-
-        def build(n, route):
+        def build(n, capacity, route):
             for _ in range(n):
                 plant = self._new_plant(capacity, route)
                 plant.pool_history.append((ctx.year, "construction"))
                 self.pools["construction"].append(plant)
 
-        if not proposals:
-            build(int(np.floor(budget/capacity + 0.5)), max(built, key=lambda c: c[0])[1].route)
-            return
         chosen = []
-        for _, plant in sorted(candidates, key=lambda c: (-c[0], c[1] in templates, c[1].uid)):
-            if plant in templates:
-                n = int(budget//capacity)
-                build(n, plant.route)
-                budget -= n*capacity
-            elif plant.capacity <= budget:
-                chosen.append(plant)
-                budget -= plant.capacity
-        self.pipeline.move(self.pools, "proposed", "construction", lambda plants, _: [p for p in plants if p in chosen],
-                           ctx, moved)
+        for route in last_operating:
+            if not last_regular[route] or last_operating[route] <= 0:
+                continue
+            capacity = float(np.median(last_regular[route]))
+            template = self._new_plant(capacity, route)
+            proposals = []
+            if params.build_proposed:
+                for plant in self.pools["proposed"]:
+                    if route is not None and getattr(plant, "route", None) != route:
+                        continue
+                    if plant.capex is None:
+                        plant.capex = self.capex_intensity*plant.capacity
+                    npv, pi = index(plant)
+                    if npv > 0:
+                        proposals.append((pi, plant))
+            npv, pi = index(template)
+            candidates = proposals + ([(pi, template)] if npv > 0 else [])
+            if not candidates:
+                continue
+            budget = (min(params.max_expansion_share, params.expansion_speed*max(c[0] for c in candidates))
+                      * last_operating[route])
+            if not proposals:
+                build(int(np.floor(budget/capacity + 0.5)), capacity, route)
+                continue
+            for _, plant in sorted(candidates, key=lambda c: (-c[0], c[1] is template, c[1].uid)):
+                if plant is template:
+                    n = int(budget//capacity)
+                    build(n, capacity, route)
+                    budget -= n*capacity
+                elif plant.capacity <= budget:
+                    chosen.append(plant)
+                    budget -= plant.capacity
+        if chosen:
+            self.pipeline.move(self.pools, "proposed", "construction",
+                               lambda plants, _: [p for p in plants if p in chosen], ctx, moved)
 
-    def _new_plant(self, capacity, route):
+    def _open_by_forecast(self, ctx, last_operating, last_regular, moved):
+        """Expansion by forecast (plant_opening "forecast"): each route's candidates, its known proposed projects
+        (with build_proposed) and copies of its template plant, are taken cheapest first (by conversion cost), and
+        each is built if its NPV is positive at the prices forecast for when it starts producing, with the
+        candidates built before it this year and itself in that forecast (so a plant that only breaks even at today's
+        price doesn't enter).
+
+        The forecast, for plant_construction_time years ahead: each of the stage's markets needs last year's
+        production grown at its average yearly growth over up to the last five years (none before there are two);
+        the stage's supply is its operating plants, its plants under construction and the candidates built so far,
+        at its parents' decision prices; the forecast prices are where that supply meets those quantities (one
+        price per market), held flat over the plant's life. A route builds at most max_expansion_share of its
+        operating capacity last year, so it has that many template copies (as many as fit at the median capacity of
+        its regular operating plants), with conversion costs spread over the starting plants' and capacities over its
+        operating plants', the cheapest the largest (new_plant_spread).
+
+        Args:
+            ctx (PoolContext): Context of this stage.
+            last_operating (dict): {route: its operating capacity during last year's solve, without recycled supply}.
+            last_regular (dict): {route: capacities of its regular operating plants last year}.
+            moved (set): uids of plants that moved earlier in this step; updated in place.
+        """
+        params = self.params
+        self.sold.append({m: ctx.ctx.production_of(m) for m in self.markets})
+        if self.frontier_cost is None:
+            return
+        years = params.plant_construction_time
+        recent = self.sold[-6:]
+        wanted = {}
+        for m in self.markets:
+            first, last = recent[0][m], recent[-1][m]
+            growth = (last/first)**(1/(len(recent) - 1)) - 1 if len(recent) > 1 and first > 0 and last > 0 else 0.0
+            wanted[m] = last*(1 + max(growth, 0.0))**years
+        parents = getattr(self.supply, "parent_names", [])
+        p_u = self.parent_prices(ctx.parent_decision_prices) if parents else None
+        parent_paths = {m: np.full(params.plant_life, ctx.parent_decision_prices[m]) for m in parents}
+        existing = list(self.pools["operating"]) + list(self.pools["construction"])
+        guess = self.by_market(ctx.decision_price)
+
+        def forecast(extra):
+            curve = copy.copy(self.supply)
+            curve.set_plants(existing + extra)
+            names = list(self.markets)
+            target = np.array([wanted[m] for m in names])
+            scale = np.maximum(target, 1e-9)
+
+            def gap(x):
+                p = np.exp(x)
+                if isinstance(curve, CoProductCurve):
+                    made = curve(p, p_u)
+                else:
+                    made = np.atleast_1d(curve(p[0], p_u) if parents else curve(p[0]))
+                return (made - target)/scale
+
+            x0 = np.log([max(guess[m], 1e-9) for m in names])
+            x = least_squares(gap, x0, method="trf", xtol=1e-10, ftol=1e-10).x
+            return dict(zip(names, np.exp(x)))
+
+        def npv_at(plant, prices):
+            paths = self.from_markets({m: np.full(params.plant_life, prices[m]) for m in self.markets})
+            return plant_npv(plant, paths, parent_paths, params)[0]
+
+        built, chosen = [], []
+        for route in last_operating:
+            if not last_regular[route] or last_operating[route] <= 0:
+                continue
+            capacity = float(np.median(last_regular[route]))
+            ceiling = params.max_expansion_share*last_operating[route]
+            n = max(int(ceiling//capacity), 1)
+            if params.new_plant_spread > 0 and n > 1 and self.starting_costs is not None:
+                base = np.percentile(self.starting_costs, params.expansion_cost_percentile)
+                spread = params.new_plant_spread*np.linspace(-1, 1, n)
+                costs = [self.frontier_cost*np.percentile(self.starting_costs, 50 + d)/base for d in spread]
+                # The cheapest copy is the largest
+                sizes = [float(np.percentile(last_regular[route], 50 - d)) for d in spread]
+            else:
+                costs, sizes = [self.frontier_cost]*n, [capacity]*n
+            candidates = [self._new_plant(size, route, c) for size, c in zip(sizes, costs)]
+            if params.build_proposed:
+                for plant in self.pools["proposed"]:
+                    if route is None or getattr(plant, "route", None) == route:
+                        if plant.capex is None:
+                            plant.capex = self.capex_intensity*plant.capacity
+                        candidates.append(plant)
+            used = 0.0
+            for plant in sorted(candidates, key=lambda p: (p.conversion_cost, p.uid)):
+                if used + plant.capacity > ceiling + 1e-9:
+                    continue
+                if npv_at(plant, forecast(built + chosen + [plant])) > 0:
+                    (chosen if plant in self.pools["proposed"] else built).append(plant)
+                    used += plant.capacity
+        for plant in built:
+            plant.pool_history.append((ctx.year, "construction"))
+            self.pools["construction"].append(plant)
+        if chosen:
+            self.pipeline.move(self.pools, "proposed", "construction",
+                               lambda plants, _: [p for p in plants if p in chosen], ctx, moved)
+
+    def _new_plant(self, capacity, route, conversion_cost=None):
         """A plant built now on one of the stage's routes (None for a stage without routes): at the technology
-        frontier, with the route's intensities (and yields, for a co-product stage, the stage's where the route
-        gives none) and capex = capex_intensity * capacity."""
+        frontier (or the given conversion cost), with the route's intensities (and yields, for a co-product stage,
+        the stage's where the route gives none) and capex = capex_intensity * capacity."""
+        cost = self.frontier_cost if conversion_cost is None else conversion_cost
         spec = getattr(self.supply, "routes", {}).get(route, {})
         intensities = dict(spec.get("intensities", {}))
         if isinstance(self.supply, CoProductCurve):
-            return CoProductPlant(capacity, self.frontier_cost, yields={**self.supply.yields, **spec.get("yields", {})},
+            return CoProductPlant(capacity, cost, yields={**self.supply.yields, **spec.get("yields", {})},
                                   extraction_costs=dict(self.supply.extraction), intensities=intensities,
                                   capex=self.capex_intensity*capacity, synthetic=True, route=route)
-        return SupplyPlant(capacity, self.frontier_cost, intensities=intensities,
-                           capex=self.capex_intensity*capacity, synthetic=True, route=route)
+        return SupplyPlant(capacity, cost, intensities=intensities, capex=self.capex_intensity*capacity,
+                           synthetic=True, route=route)

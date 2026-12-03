@@ -55,6 +55,13 @@ class ModelParams:
             total costs in the first year that sets the cost of its recycled supply.
         build_proposed (bool): Let known proposed processing projects compete with the generic template plant
             for the expansion budget, each on its own NPV. Off: proposed projects are never built.
+        plant_opening (str): How processing stages decide what to build. "forecast": candidates, cheapest first,
+            each built if it pays at the price forecast for when it starts producing, itself and the ones built
+            before it included. "budget": a yearly budget sized by the best profitability index, at last year's prices.
+        new_plant_spread (float): For plant_opening "forecast", new template plants' conversion costs spread
+            evenly from the (50 - this) to the (50 + this) percentile of the starting plants' conversion costs, and
+            their capacities over the same percentiles of the route's operating plants' capacities, the cheapest the
+            largest; 0: all at expansion_cost_percentile and the median capacity.
     """
     start_year: int = 2024
     end_year: int = 2050
@@ -84,6 +91,8 @@ class ModelParams:
     recycling: bool = False
     recycling_cost_percentile: float = 25
     build_proposed: bool = False
+    plant_opening: str = "forecast"
+    new_plant_spread: float = 10.0
 
     def __post_init__(self):
         # A mine or plant that passes its NPV gate in year t can produce from year t + 1 at the earliest,
