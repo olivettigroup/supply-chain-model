@@ -96,7 +96,8 @@ def chain_panels(layout, sharex=True, height_ratio=1.5):
 
     Args:
         layout (list): One list of stage names per column, e.g. [["Upstream"], ["Midstream"],
-            ["Element A", "Element B"]].
+            ["Element A", "Element B"]]. None leaves that slot of its column empty, e.g. ["Upstream", None]
+            puts Upstream in the top row with nothing under it.
         sharex (bool, optional): Share the x axis between panels, writing its tick labels only under the
             bottom panel of each column. Defaults to True.
         height_ratio (float, optional): Height of a panel in a shorter column, as a multiple of the
@@ -108,19 +109,24 @@ def chain_panels(layout, sharex=True, height_ratio=1.5):
     rows = max(len(column) for column in layout)
     fig = plt.figure(figsize=(PANEL[0]*len(layout), PANEL[1]*(1 + 0.5*(rows - 1))))
     axes, first = {}, None
-    # Each column is a subfigure with its own layout; a shorter column has empty rows above and below
-    for sub, column in zip(np.atleast_1d(fig.subfigures(1, len(layout))), layout):
+    # Each column is a grid of its own inside one row of columns; a shorter column has empty rows above and below
+    outer = fig.add_gridspec(1, len(layout))
+    for j, column in enumerate(layout):
         panel = 1.0 if len(column) == rows else min(height_ratio, rows/len(column))
         spare = (rows - panel*len(column))/2
         ratios = ([spare] if spare else []) + [panel]*len(column) + ([spare] if spare else [])
-        grid = sub.add_gridspec(len(ratios), 1, height_ratios=ratios)
+        grid = outer[0, j].subgridspec(len(ratios), 1, height_ratios=ratios)
         for i, name in enumerate(column):
-            axes[name] = sub.add_subplot(grid[i + bool(spare), 0], sharex=first if sharex else None)
-            first = first or axes[name]
+            if name is not None:
+                axes[name] = fig.add_subplot(grid[i + bool(spare), 0], sharex=first if sharex else None)
+                first = first or axes[name]
     for column in layout:
         if sharex:
-            for name in column[:-1]:
-                axes[name].tick_params(labelbottom=False)
+            # Tick labels only under a panel with no panel below it
+            for i, name in enumerate(column):
+                if name is not None and any(below is not None for below in column[i + 1:]):
+                    axes[name].tick_params(labelbottom=False)
+        column = [name for name in column if name is not None]
         if len(column) > 1:
             # One y label for a stacked column, centred on it: a half-height panel is too short for its own.
             # The middle panel's label (with an even count, the upper middle one's, at its bottom edge) is
@@ -136,7 +142,7 @@ def chain_panels(layout, sharex=True, height_ratio=1.5):
             for name in column:
                 if axes[name].yaxis.label is not middle:
                     axes[name].yaxis.label.set_color("none")
-    return fig, {name: axes[name] for column in layout for name in column}
+    return fig, {name: axes[name] for column in layout for name in column if name is not None}
 
 
 def _spread(positions, gap):

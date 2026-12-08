@@ -43,6 +43,9 @@ SHEETS = {
         "ref_parent_price": (NAN, "Parent price at which the stage's plant costs in `plants` are quoted. Blank: the "
                                   "parent's base_price (or the price the fill-in works out for it); 0 when it has none, "
                                   "so the costs leave this input out."),
+        "price_response": (0.0, "How the input's intensity follows its price, within each year's solve: "
+                                "intensity = the given intensity x (price / ref_parent_price)**this, for every "
+                                "plant of the stage. Negative: less of a dearer input. 0: a fixed recipe."),
         "route": ("", "For a stage whose plants buy different inputs (e.g. light or heavy feed): the route this input "
                       "belongs to. Each plant follows one route and buys only that route's inputs. Blank on every row "
                       "of a stage without routes."),
@@ -95,6 +98,9 @@ SHEETS = {
                        "supplies."),
         "yield_low": (NAN, "Lowest yield the data supports, to check a worked-out yield against. Optional."),
         "yield_high": (NAN, "Highest yield the data supports, to check a worked-out yield against. Optional."),
+        "recovery": (NAN, "Instead of a yield, for one output of a route whose other yields are worked out: the share of "
+                          "the feed the route recovers in all. The output's yield is this minus the route's other "
+                          "yields (e.g. a by-product that is the rest of the feed)."),
     },
     "stage_summaries": {
         "stage": ("", "Stage whose pool is filled."),
@@ -118,6 +124,8 @@ SHEETS = {
         "phi": (1.0, "Factor by which volume growth is scaled by end_year (1: constant growth)."),
         "chi": (1.0, "Factor by which every intensity of the sector has changed by end_year (1: constant)."),
         "elasticity": (NAN, "Price elasticity of the volume to the sector's input price."),
+        "eta": (0.1, "Supply elasticity of the sector's factory above its cost: the sector's products come from one "
+                     "factory with capacity at its trend volume, supplied like a plant."),
         "material_cost_share": (1.0, "Share of the sector's product cost made up by the materials it draws, at the base prices (e.g. 0.02). Above 0, at most 1."),
         "lifetime": (NAN, "Mean product lifetime in years. Blank: no end-of-life flows."),
         "lifetime_sd": (NAN, "Standard deviation of the lifetime. Blank: lifetime_sd_fraction x lifetime."),
@@ -620,7 +628,7 @@ MINIMUM_FILL = {
     "resource_cost_min_factor": 0.7,      # resource mine costs spread from this x the break-even cost ...
     "resource_cost_max_factor": 3,        # ... up to this x it
     "capex_price_ratio": 1.4,             # mining capex_intensity = this x the mining price
-    "processing_cost_steepness": 1.5,     # P90 / P25 ratio of processing conversion costs
+    "processing_cost_steepness": 3.0,     # P90 / P25 ratio of processing conversion costs
     "plant_capex_conversion_ratio": 3.0,  # processing capex_intensity = this x the median conversion cost
     "idle_cost_margin": 0.05,             # an idle plant without a cost costs this much above its restart point
     "extraction_cost_fraction": 0.05,     # a co-product output's extraction cost, if not given, is this x its base price
@@ -1022,7 +1030,8 @@ def _minimum_coproduct(log, name, eta, routes, shares, extraction, q0, growth, p
         capacity_log_sd (float): Spread of plant sizes (see generate_cost_curve).
         capex_intensity (float, optional): Capex per unit of annual feed capacity, if given; else
             plant_capex_conversion_ratio x the median conversion cost.
-        derive (tuple, optional): (route, feed its parent supplies at base prices, {output: (yield_low, yield_high)})
+        derive (tuple, optional): (route, feed its parent supplies at base prices, {output: (yield_low, yield_high)},
+            {output: recovery} for outputs whose yield is the rest of the route's recovery)
             for a route whose yields are blank. Defaults to None.
 
     Returns:
@@ -1105,7 +1114,7 @@ def _minimum_coproduct(log, name, eta, routes, shares, extraction, q0, growth, p
         known_supply = coproduct_quantities(at, [p["capacity"] for p in given], [p["cost"] for p in given], known_yields,
                                             known_extraction, known_capacity, eta)[0].sum(axis=0)
     if derive is not None:
-        route, feed, ranges = derive
+        route, feed, ranges, rest = derive
         spec = routes[route]["yields"]
         others = [p for p in given if _route_of(p, routes) != route]
         made = np.zeros(len(outputs))
@@ -1115,7 +1124,7 @@ def _minimum_coproduct(log, name, eta, routes, shares, extraction, q0, growth, p
             made = coproduct_quantities(at, [p["capacity"] for p in others], [p["cost"] for p in others], own,
                                         own_extraction, own_capacity, eta)[0].sum(axis=0)
         for j, o in enumerate(outputs):
-            if np.isnan(spec[o]):
+            if np.isnan(spec[o]) and o not in rest:
                 if q0[o] <= 0:
                     raise ValueError(f"Route outputs: {o!r} on route {route!r} of {name!r} has a blank yield but no "
                                      "demand to work it out from; give its yield.")
@@ -1126,6 +1135,10 @@ def _minimum_coproduct(log, name, eta, routes, shares, extraction, q0, growth, p
                 if (not _missing(low) and spec[o] < low) or (not _missing(high) and spec[o] > high):
                     warnings.warn(f"Stage {name!r}: the worked-out yield of {o!r} on route {route!r}, {spec[o]:.4g}, is "
                                   f"outside the range the data supports ({low:.4g} to {high:.4g}).")
+        for o, recovery in rest.items():
+            spec[o] = float(recovery - sum(y for x, y in spec.items() if x not in rest))
+            _log(log, "route_outputs", {"stage": name, "route": route}, "yield", spec[o], "derived",
+                 f"{o}: the route's recovery {recovery:g} - its other yields")
         if min(spec.values()) < 0 or sum(spec.values()) > 1:
             raise ValueError(f"Stage {name!r}: the worked-out yields on route {route!r} ({spec}) are negative or add up "
                              "to more than 1: the other routes' known plants and the route's feed don't fit the demand.")
@@ -1463,9 +1476,10 @@ def _fill_minimum(log, model_input, stages, parents, minimum, plants, params, rn
                 # Feeders without a cost yet run at their capacity
                 supply = (plant_quantities(price[parent], caps[costs > 0], costs[costs > 0], float(stages[supplier]["eta"])).sum()
                           + caps[costs <= 0].sum())
+                own = [r for r in route_rows if r["stage"] == name and r["route"] == route]
                 spec = (route, float(supply)/intensity,
-                        {r["output"]: (r.get("yield_low", np.nan), r.get("yield_high", np.nan)) for r in route_rows
-                         if r["stage"] == name and r["route"] == route})
+                        {r["output"]: (r.get("yield_low", np.nan), r.get("yield_high", np.nan)) for r in own},
+                        {r["output"]: float(r["recovery"]) for r in own if not _missing(r.get("recovery"))})
             new, capex, conversion, made[name] = _minimum_coproduct(
                 log, name, float(row["eta"]), routes[name], shares[name],
                 _extraction_costs([r for r in outputs if r["stage"] == name]),
@@ -1998,7 +2012,8 @@ def chain_from_inputs(model_input, params=None, **changes):
             material_cost_share=float(row["material_cost_share"]), lifetime=_value(row["lifetime"]), lifetime_sd=_value(row["lifetime_sd"]),
             collection_rate=float(row["collection_rate"]), disassembly_rate=float(row["disassembly_rate"]),
             technology=technologies.get(row["technology"]) if not _missing(row["technology"]) else None,
-            recycling_targets=targets or None, history_growth=_value(row["history_growth"])))
+            recycling_targets=targets or None, history_growth=_value(row["history_growth"]),
+            eta=float(row["eta"])))
 
     built = {}
 
@@ -2069,6 +2084,13 @@ def chain_from_inputs(model_input, params=None, **changes):
                 supply = SupplyCurve(operating, eta=eta)
             built[name] = ProcessingStage(supply, demand, name=name, capex_intensity=float(row["capex_intensity"]),
                                           pools=pools)
+            responses = {parent: (float(r["price_response"]), refs[parent]) for parent, r in parents[name].items()
+                         if float(_value(r["price_response"], 0.0)) and refs[parent] > 0}
+            if responses:
+                built[name].price_responses = responses
+                for plant in list(supply.plants) + [p for pool in pools.values() for p in pool]:
+                    plant.price_responses = dict(responses)
+                supply.refresh()
         return built[name]
 
     return SupplyChain([build(name) for name, ps in parents.items() if not ps], params=params)

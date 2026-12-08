@@ -50,6 +50,8 @@ class SupplyPlant:
         self.capacity = capacity
         self.intensities = intensities
         self.conversion_cost = cost
+        # Inputs whose intensity follows their price, {parent: (response, base price)}; see intensities_at
+        self.price_responses = {}
         # Last year's parent prices {parent stage name: price}, set by the supply curve
         self.upstream_prices = {}
         self.capex = capex
@@ -62,8 +64,28 @@ class SupplyPlant:
         """Total cost per unit of output, at last year's upstream prices."""
         return self.conversion_cost + self.input_cost(self.upstream_prices)
 
+    def intensities_at(self, parent_prices):
+        """Parent material per unit of output at the given parent prices: the plant's intensities, each input in
+        price_responses scaled by (its price / its base price)**response, so the recipe follows the price both ways.
+
+        Args:
+            parent_prices (dict): {parent stage name: price, or an array of prices}. An input left out keeps its
+                given intensity.
+
+        Returns:
+            dict: {parent stage name: intensity, or an array of intensities}.
+        """
+        out = {}
+        for name, I in (self.intensities or {}).items():
+            if name in self.price_responses and name in parent_prices:
+                response, base = self.price_responses[name]
+                I = I*(np.asarray(parent_prices[name], dtype=float)/base)**response
+            out[name] = I
+        return out
+
     def input_cost(self, parent_prices):
-        """Cost of the parent material in one unit of output: the sum over parents of intensity * price.
+        """Cost of the parent material in one unit of output: the sum over parents of intensity * price, with
+        the intensities at those prices (intensities_at).
 
         Args:
             parent_prices (dict): {parent stage name: price, or an array of prices}. A parent left out
@@ -72,7 +94,7 @@ class SupplyPlant:
         Returns:
             float or array: The input cost (an array when the prices are).
         """
-        return sum(I*parent_prices.get(name, 0.0) for name, I in (self.intensities or {}).items())
+        return sum(I*parent_prices.get(name, 0.0) for name, I in self.intensities_at(parent_prices).items())
 
     @property
     def usable_capacity(self):
@@ -1058,6 +1080,9 @@ class ProcessingStage(SupplyChainStage):
         self.starting_costs = None
         # Production on each market in each year so far, {market: quantity} per year (plant_opening "forecast")
         self.sold = []
+        # Inputs whose intensity follows their price, {parent market: (response, base price)}, given to every
+        # plant the stage builds (SupplyPlant.intensities_at)
+        self.price_responses = {}
 
     def set_params(self, params):
         """Give the stage its model parameters, and set the starting technology frontier: the
@@ -1349,8 +1374,11 @@ class ProcessingStage(SupplyChainStage):
         spec = getattr(self.supply, "routes", {}).get(route, {})
         intensities = dict(spec.get("intensities", {}))
         if isinstance(self.supply, CoProductCurve):
-            return CoProductPlant(capacity, cost, yields={**self.supply.yields, **spec.get("yields", {})},
-                                  extraction_costs=dict(self.supply.extraction), intensities=intensities,
-                                  capex=self.capex_intensity*capacity, synthetic=True, route=route)
-        return SupplyPlant(capacity, cost, intensities=intensities, capex=self.capex_intensity*capacity,
-                           synthetic=True, route=route)
+            plant = CoProductPlant(capacity, cost, yields={**self.supply.yields, **spec.get("yields", {})},
+                                   extraction_costs=dict(self.supply.extraction), intensities=intensities,
+                                   capex=self.capex_intensity*capacity, synthetic=True, route=route)
+        else:
+            plant = SupplyPlant(capacity, cost, intensities=intensities, capex=self.capex_intensity*capacity,
+                                synthetic=True, route=route)
+        plant.price_responses = dict(self.price_responses)
+        return plant

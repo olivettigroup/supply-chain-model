@@ -194,9 +194,11 @@ class SupplyChain:
     def _add_recycled_supply(self):
         """Give every stage that a sector's recycling targets name one recycled-supply plant, stocked
         with the first year's secondary material. Only processing stages can take recycled material.
+        Sectors without a lifetime have no end of life, so their targets are not used.
         """
         inflows = self._secondary_inflows()
-        for sector in self.sectors:
+        recycling = [sector for sector in self.sectors if sector.lifetime is not None]
+        for sector in recycling:
             for target in sector.recycling_targets.values():
                 if target not in self.stage_idx:
                     raise ValueError(f"Sector {sector.name!r} sends recycled material to {target!r}, which is not a stage.")
@@ -204,7 +206,7 @@ class SupplyChain:
                 if not isinstance(stage, ProcessingStage) or isinstance(stage.supply, CoProductCurve):
                     raise ValueError(f"Sector {sector.name!r} sends recycled material to {target!r}; only "
                                      "processing stages with one output can take recycled material.")
-        for target in dict.fromkeys(t for sector in self.sectors for t in sector.recycling_targets.values()):
+        for target in dict.fromkeys(t for sector in recycling for t in sector.recycling_targets.values()):
             self.stages[self.stage_idx[target]].add_recycled_supply(inflows.get(target, 0.0))
 
     def snapshot(self, t):
@@ -345,7 +347,8 @@ class SupplyChain:
         prices = dict(res)
         for s in self.stages:
             if isinstance(s.supply, SupplyCurve2D) and s.parents:
-                unfloored = s.supply.conversion_costs + s.supply.plant_intensities @ s.parent_prices(prices)
+                p_u = np.atleast_1d(np.asarray(s.parent_prices(prices), dtype=float))
+                unfloored = s.supply.conversion_costs + (s.supply.intensities_at(p_u)*p_u).sum(axis=1)
                 n_floored = int(np.sum(unfloored < MIN_COST_FACTOR*s.supply.costs))
                 if n_floored:
                     warnings.warn(f"{self._current_year}: the MIN_COST_FACTOR cost floor binds for "

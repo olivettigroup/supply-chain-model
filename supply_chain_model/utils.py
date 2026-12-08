@@ -291,7 +291,24 @@ class SupplyCurve2D():
         self.plant_intensities = np.array(
             [[(plant.intensities or {}).get(name, 0.0) for name in self.parent_names] for plant in self.plants],
             dtype=float).reshape(len(self.plants), len(self.parent_names))
-        self.costs = self.conversion_costs + self.plant_intensities @ self.p_u
+        # Each plant's response and base price per parent (SupplyPlant.price_responses); 0 and 1 where it has none
+        pairs = np.array([[plant.price_responses.get(name, (0.0, 1.0)) for name in self.parent_names]
+                          for plant in self.plants], dtype=float).reshape(*self.plant_intensities.shape, 2)
+        self.responses, self.response_bases = pairs[..., 0], pairs[..., 1]
+        self.costs = self.conversion_costs + (self.intensities_at()*self.p_u).sum(axis=1)
+
+    def intensities_at(self, p_u=None):
+        """Each plant's intensity of each parent at the given upstream prices: plant_intensities, scaled by
+        (price / base price)**response for inputs whose recipe follows their price (SupplyPlant.intensities_at).
+
+        Args:
+            p_u (array, optional): Upstream prices, in parent_names order. Defaults to the curve's upstream prices.
+
+        Returns:
+            array: One row per plant, one column per parent.
+        """
+        p_u = self.p_u if p_u is None else np.atleast_1d(np.asarray(p_u, dtype=float))
+        return self.plant_intensities*(p_u/self.response_bases)**self.responses
 
     def _quote(self, plants):
         """Split each new plant's total cost, quoted at the curve's upstream prices, into conversion
@@ -352,7 +369,8 @@ class SupplyCurve2D():
             array: Cost of each plant.
         """
         p_u = self.p_u if p_u is None else np.atleast_1d(np.asarray(p_u, dtype=float))
-        return np.maximum(self.conversion_costs + self.plant_intensities @ p_u, MIN_COST_FACTOR*self.costs)
+        return np.maximum(self.conversion_costs + (self.intensities_at(p_u)*p_u).sum(axis=1),
+                          MIN_COST_FACTOR*self.costs)
 
     def _plant_quantities(self, p_d, p_u=None):
         """Per-plant quantities supplied at the given price(s).
@@ -394,7 +412,7 @@ class SupplyCurve2D():
             array: Resulting upstream quantities for each price.
         """
         k = self.parent_names.index(parent)
-        demand = (self._plant_quantities(p_d, p_u)*self.plant_intensities[:, k]).sum(axis=-1)
+        demand = (self._plant_quantities(p_d, p_u)*self.intensities_at(p_u)[:, k]).sum(axis=-1)
 
         return demand.item() if np.isscalar(p_d) else demand
     
@@ -465,7 +483,7 @@ class CoProductCurve(SupplyCurve2D):
             float: The quantity.
         """
         k = self.parent_names.index(parent)
-        return float((self.quantities(p_out, p_u)[1]*self.plant_intensities[:, k]).sum())
+        return float((self.quantities(p_out, p_u)[1]*self.intensities_at(p_u)[:, k]).sum())
 
 
 def run_fraction(t, params):
@@ -494,7 +512,7 @@ class RecyclingTechnology():
 class Sector():
     def __init__(self, name, elasticity, V0, cagr, intensities, phi=1.0, chi=1.0, material_cost_share=1.0,
                  lifetime=None, lifetime_sd=None, collection_rate=1.0, disassembly_rate=1.0, technology=None,
-                 recycling_targets=None, history_growth=None):
+                 recycling_targets=None, history_growth=None, eta=0.1):
         """A demand sector (e.g. a product): one volume that responds to the price of its
         inputs, drawing material from one or more stages, and whose products come back as end-of-life
         scrap.
@@ -505,6 +523,11 @@ class Sector():
         V = V_nom * (P / P_nom)**elasticity. The curve passes through (P_nom, V_nom): P_nom is the
         input price at the drawn stages' base prices in the first year, and at last year's equilibrium
         prices after that. Stage e draws I_e * V.
+
+        The sector's products come from one factory, supplied like a plant (plant_quantities): capacity
+        V_nom at cost P, with eta its elasticity above cost and the switch-on below. The product price p
+        then clears V_nom * switch_on(p / P) * (p / P)**eta = V_nom * (p / P_nom)**elasticity, and
+        V = V_nom * (p / P_nom)**elasticity. With eta None the product price is the cost P (flat supply).
 
         What the sector consumed comes back at end of life spread around its lifetime (fate curve),
         and collection, disassembly and the technology's recovery turn it into secondary material.
@@ -535,8 +558,11 @@ class Sector():
                 Defaults to each element re-entering its own stage.
             history_growth (float, optional): Driver growth rate before the run, used by the backcast
                 instead of cagr * phi**x. Defaults to None.
+            eta (float, optional): Supply elasticity of the sector's factory above its cost; None for no
+                factory (the product price is its cost). Defaults to 0.1.
         """
         self.name = name
+        self.eta = eta
         self.elasticity = elasticity
         self.V = float(V0)
         self.cagr = cagr
@@ -586,7 +612,28 @@ class Sector():
         is zero (every intensity and other_cost zero) has nothing to respond to and stays at V_nom."""
         if self.P_nom == 0:
             return self.V
-        return self.V*(self.price(prices)/self.P_nom)**self.elasticity
+        cost = self.price(prices)/self.P_nom
+        return self.V*(self.product_price(cost)*cost)**self.elasticity
+
+    def product_price(self, cost):
+        """The sector's product price over its cost, for a cost `cost` times P_nom: 1 without a factory (eta None),
+        else the ratio r at which the factory's supply meets the volume, switch_on(r) * r**eta =
+        (r * cost)**elasticity.
+
+        Args:
+            cost (float): The input price over P_nom.
+
+        Returns:
+            float: The product price over the cost.
+        """
+        if self.eta is None or self.elasticity == 0:
+            return 1.0
+        # Above cost the factory runs at full capacity, which gives the ratio in closed form
+        r = cost**(self.elasticity/(self.eta - self.elasticity))
+        if r >= 1:
+            return float(r)
+        return root_scalar(lambda r: switch_on(r)*r**self.eta - (r*cost)**self.elasticity,
+                           bracket=(MIN_PRICE_FACTOR, 1.0), method="brentq").root
 
     def demand_on(self, stage_name, prices):
         """Quantity the sector draws from a stage at stage prices {stage name: price}."""
